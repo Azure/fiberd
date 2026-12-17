@@ -207,6 +207,19 @@ func (h *jwksDirHome) hasPublished(want ready) bool {
 	return slices.Contains(h.published, want)
 }
 
+type observingVerifier struct {
+	inner       core.Verifier
+	unavailSeen atomic.Bool
+}
+
+func (v *observingVerifier) Verify(ctx context.Context, tok []byte) (core.Grant, error) {
+	g, err := v.inner.Verify(ctx, tok)
+	if errors.Is(err, core.ErrVerifyUnavailable) {
+		v.unavailSeen.Store(true)
+	}
+	return g, err
+}
+
 // TestDriveRetriesInitialJWKSFailure reproduces an initial OIDC discovery or
 // JWKS fetch failure while a grant file is already in GrantsDir: once the
 // Cache loads the signing key, Drive must admit the grant and publish ready
@@ -218,12 +231,12 @@ func TestDriveRetriesInitialJWKSFailure(t *testing.T) {
 	}
 	for _, failEndpoint := range []string{"discovery", "jwks"} {
 		t.Run("first "+failEndpoint+" request fails", func(t *testing.T) {
-			var discHits, jwksHits atomic.Int32
+			var allowRecover atomic.Bool
 			var srv *httptest.Server
 			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/.well-known/openid-configuration":
-					if failEndpoint == "discovery" && discHits.Add(1) == 1 {
+					if failEndpoint == "discovery" && !allowRecover.Load() {
 						http.Error(w, "unavailable", http.StatusServiceUnavailable)
 						return
 					}
@@ -232,7 +245,7 @@ func TestDriveRetriesInitialJWKSFailure(t *testing.T) {
 						"jwks_uri": srv.URL + "/jwks",
 					})
 				case "/jwks":
-					if failEndpoint == "jwks" && jwksHits.Add(1) == 1 {
+					if failEndpoint == "jwks" && !allowRecover.Load() {
 						http.Error(w, "unavailable", http.StatusServiceUnavailable)
 						return
 					}
@@ -258,7 +271,9 @@ func TestDriveRetriesInitialJWKSFailure(t *testing.T) {
 			}
 
 			cache := &grant.Cache{IssuerURL: srv.URL}
-			ver := &grant.Verifier{Cache: cache, Audience: "node-1", MaxStale: time.Hour}
+			obs := &observingVerifier{
+				inner: &grant.Verifier{Cache: cache, Audience: "node-1", MaxStale: time.Hour},
+			}
 			revoked, err := core.OpenRevoked(filepath.Join(t.TempDir(), "revoked.json"), time.Hour, time.Now())
 			if err != nil {
 				t.Fatal(err)
@@ -268,7 +283,7 @@ func TestDriveRetriesInitialJWKSFailure(t *testing.T) {
 				Ledger:    core.NewLedger(1),
 				RateLimit: core.NewRateLimit(100, 1<<20),
 				Runtime:   stub.New(),
-				Verify:    ver,
+				Verify:    obs,
 				Revoked:   revoked,
 			}
 			h := &jwksDirHome{dir: grantsDir, cache: cache}
@@ -280,6 +295,15 @@ func TestDriveRetriesInitialJWKSFailure(t *testing.T) {
 			go func() { defer close(runDone); h.Run(ctx) }()
 			go func() { defer close(driveDone); home.Drive(ctx, h, a) }()
 
+			waitUntil(t, "Drive observes ErrVerifyUnavailable", obs.unavailSeen.Load)
+			if h.hasPublished(ready{"pod-1", true}) {
+				t.Fatal("grant pod-1 published ready before JWKS recovered")
+			}
+			if _, ok := a.Ledger.Grant("pod-1"); ok {
+				t.Fatal("grant pod-1 admitted before JWKS recovered")
+			}
+
+			allowRecover.Store(true)
 			deadline := time.Now().Add(5 * time.Second)
 			for !h.hasPublished(ready{"pod-1", true}) {
 				if time.Now().After(deadline) {
@@ -299,9 +323,11 @@ func TestDriveRetriesInitialJWKSFailure(t *testing.T) {
 }
 
 type toggleVerifier struct {
-	mu    sync.Mutex
-	err   error
-	calls atomic.Int32
+	mu           sync.Mutex
+	err          error
+	recoverAfter []byte
+	calls        atomic.Int32
+	resolved     atomic.Int32
 }
 
 func (v *toggleVerifier) setErr(err error) {
@@ -310,15 +336,27 @@ func (v *toggleVerifier) setErr(err error) {
 	v.err = err
 }
 
+func (v *toggleVerifier) setRecoverAfter(tok []byte) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.recoverAfter = bytes.Clone(tok)
+}
+
 func (v *toggleVerifier) Verify(_ context.Context, tok []byte) (core.Grant, error) {
 	v.calls.Add(1)
 	v.mu.Lock()
 	err := v.err
+	if err != nil && len(v.recoverAfter) > 0 && bytes.Equal(tok, v.recoverAfter) {
+		v.recoverAfter = nil
+		v.err = nil
+	}
 	v.mu.Unlock()
 	if err != nil {
 		return core.Grant{}, err
 	}
-	return grant.InsecureJSONVerifier{}.Verify(context.Background(), tok)
+	g, verr := grant.InsecureJSONVerifier{}.Verify(context.Background(), tok)
+	v.resolved.Add(1)
+	return g, verr
 }
 
 func waitUntil(t *testing.T, what string, cond func() bool) {
@@ -377,8 +415,7 @@ func TestDriveRetriesVerifyUnavailable(t *testing.T) {
 		waitUntil(t, "retry while unavailable", func() bool { return v.calls.Load() >= 2 })
 
 		v.setErr(nil)
-		before := v.calls.Load()
-		waitUntil(t, "permanent failure attempt", func() bool { return v.calls.Load() > before })
+		waitUntil(t, "permanent failure attempt", func() bool { return v.resolved.Load() >= 1 })
 		time.Sleep(25 * time.Millisecond)
 		after := v.calls.Load()
 		time.Sleep(25 * time.Millisecond)
@@ -410,8 +447,7 @@ func TestDriveRetriesVerifyUnavailable(t *testing.T) {
 		})
 
 		v.setErr(nil)
-		before := v.calls.Load()
-		waitUntil(t, "recovery check", func() bool { return v.calls.Load() > before })
+		waitUntil(t, "recovery check", func() bool { return v.resolved.Load() >= 1 })
 		time.Sleep(25 * time.Millisecond)
 		if got := a.Ledger.Statuses(); len(got) != 0 {
 			t.Fatalf("removed grant was admitted on recovery: %v", got)
@@ -469,6 +505,63 @@ func TestDriveRetriesVerifyUnavailable(t *testing.T) {
 		g, ok := a.Ledger.Grant("g1")
 		if !ok || g.FiberMax != 2 {
 			t.Fatalf("ledger grant = %+v (%v), want FiberMax=2", g, ok)
+		}
+		close(h.events)
+		waitDone(t, done)
+	})
+
+	t.Run("mid-pass recovery after newer unavailable token defers older grant", func(t *testing.T) {
+		v := &toggleVerifier{err: unavail}
+		a := newCore(t)
+		a.Verify = v
+		h := &fakeHome{events: make(chan home.GrantEvent)}
+		done := make(chan struct{})
+		go func() { defer close(done); home.DriveWithRetry(context.Background(), h, a, 5*time.Millisecond) }()
+
+		h.events <- added(g1)
+		h.events <- added(g1v2)
+		h.events <- removed("sync")
+		waitUntil(t, "initial deliveries processed", func() bool {
+			return slices.Contains(h.publishedSlice(), ready{"sync", false})
+		})
+
+		v.setRecoverAfter(g1v2)
+		waitUntil(t, "newer grant admitted after mid-pass recovery", func() bool {
+			return slices.Contains(h.publishedSlice(), ready{"g1", true})
+		})
+		time.Sleep(25 * time.Millisecond)
+		g, ok := a.Ledger.Grant("g1")
+		if !ok || g.FiberMax != 2 {
+			t.Fatalf("ledger grant = %+v (%v), want FiberMax=2", g, ok)
+		}
+		close(h.events)
+		waitDone(t, done)
+	})
+
+	t.Run("redelivered older token moves ahead of newer pending token (A/B/A)", func(t *testing.T) {
+		v := &toggleVerifier{err: unavail}
+		a := newCore(t)
+		a.Verify = v
+		h := &fakeHome{events: make(chan home.GrantEvent)}
+		done := make(chan struct{})
+		go func() { defer close(done); home.DriveWithRetry(context.Background(), h, a, 5*time.Millisecond) }()
+
+		h.events <- added(g1)
+		h.events <- added(g1v2)
+		h.events <- added(g1)
+		h.events <- removed("sync")
+		waitUntil(t, "A/B/A deliveries processed", func() bool {
+			return slices.Contains(h.publishedSlice(), ready{"sync", false})
+		})
+
+		v.setErr(nil)
+		waitUntil(t, "redelivered A grant admitted", func() bool {
+			return slices.Contains(h.publishedSlice(), ready{"g1", true})
+		})
+		time.Sleep(25 * time.Millisecond)
+		g, ok := a.Ledger.Grant("g1")
+		if !ok || g.FiberMax != 1 {
+			t.Fatalf("ledger grant = %+v (%v), want FiberMax=1", g, ok)
 		}
 		close(h.events)
 		waitDone(t, done)

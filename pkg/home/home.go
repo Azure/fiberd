@@ -114,11 +114,15 @@ func drive(ctx context.Context, h Home, a *core.Core, retryEvery time.Duration) 
 	defer stopTicker()
 
 	for {
-		if len(pending) > 0 && ticker == nil {
-			ticker = time.NewTicker(retryEvery)
-			tickCh = ticker.C
-		} else if len(pending) == 0 {
+		if len(pending) > 0 {
+			if ticker == nil {
+				ticker = time.NewTicker(retryEvery)
+				tickCh = ticker.C
+			}
+		} else {
 			stopTicker()
+			clear(removedSeq)
+			clear(admittedSeq)
 		}
 		select {
 		case <-ctx.Done():
@@ -135,26 +139,31 @@ func drive(ctx context.Context, h Home, a *core.Core, retryEvery time.Duration) 
 					pending = upsertPending(pending, ev.Token, seq)
 				}
 			case GrantRemoved:
-				removedSeq[ev.UID] = seq
+				if len(pending) > 0 {
+					removedSeq[ev.UID] = seq
+				}
 				a.Remove(ctx, ev.UID)
 				_ = h.PublishReady(ctx, ev.UID, false)
 			}
 		case <-tickCh:
-			var next []pendingGrant
 			// Walk newest to oldest so a newer token for the same grant
-			// admits first and supersedes any older pending copy.
+			// admits first and supersedes any older pending copy. Defer older
+			// entries once a newer verification returns ErrVerifyUnavailable
+			// so a mid-pass recovery cannot admit an older grant first.
+			kept := 0
 			for i := len(pending) - 1; i >= 0; i-- {
 				if ctx.Err() != nil {
 					return
 				}
 				p := pending[i]
 				if tryGrant(ctx, h, a, p.token, p.seq, removedSeq, admittedSeq, p.logged) {
-					p.logged = true
-					next = append(next, p)
+					pending[i].logged = true
+					kept = i + 1
+					break
 				}
 			}
-			slices.Reverse(next)
-			pending = next
+			clear(pending[kept:])
+			pending = pending[:kept]
 		}
 	}
 }
@@ -171,9 +180,13 @@ func isPendingLogged(pending []pendingGrant, token []byte) bool {
 func upsertPending(pending []pendingGrant, token []byte, seq uint64) []pendingGrant {
 	for i := range pending {
 		if bytes.Equal(pending[i].token, token) {
-			pending[i].seq = seq
-			pending[i].logged = true
-			return pending
+			tok := pending[i].token
+			pending = slices.Delete(pending, i, i+1)
+			return append(pending, pendingGrant{
+				token:  tok,
+				seq:    seq,
+				logged: true,
+			})
 		}
 	}
 	return append(pending, pendingGrant{
