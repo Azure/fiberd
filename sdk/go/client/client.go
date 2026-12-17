@@ -16,6 +16,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"encoding/pem"
 	"fmt"
 	"strings"
 	"time"
@@ -46,10 +47,12 @@ const (
 type Fiber struct {
 	ID       string
 	Endpoint string // a URL to dial as given (unix://..., tcp://...)
-	// RoutingKey and ServerKeySHA256 are set only under a HANDOFF grant.
-	// Reach such a fiber with DialHandoff.
+	// RoutingKey, ServerKeySHA256 and ServerCertPEM are set only under a
+	// HANDOFF grant. Reach such a fiber with DialHandoff, or configure an
+	// external TLS proxy with ServerCertPEM as the backend root.
 	RoutingKey      string
 	ServerKeySHA256 string
+	ServerCertPEM   string
 	Fence           Fence
 	Kind            Kind
 }
@@ -178,7 +181,11 @@ func (c *Client) Clone(ctx context.Context, grantJWT, session string, deadline t
 	if err != nil {
 		return Fiber{}, classify(err)
 	}
-	f := Fiber{ID: r.GetFiberId(), Endpoint: r.GetEndpoint(), RoutingKey: r.GetRoutingKey(), ServerKeySHA256: r.GetServerKeySha256(), Kind: r.GetKind()}
+	var serverCertPEM string
+	if der := r.GetServerCert(); len(der) > 0 {
+		serverCertPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	}
+	f := Fiber{ID: r.GetFiberId(), Endpoint: r.GetEndpoint(), RoutingKey: r.GetRoutingKey(), ServerKeySHA256: r.GetServerKeySha256(), ServerCertPEM: serverCertPEM, Kind: r.GetKind()}
 	if fe := r.GetFence(); fe != nil {
 		f.Fence = Fence{GrantUID: fe.GetGrantUid(), Epoch: fe.GetEpoch(), Seq: fe.GetSeq()}
 	}
