@@ -69,7 +69,8 @@ type fakeBackend struct {
 	resumeCalls int
 	// events is the order of unwarms and pool discards, for tests that
 	// check what goes first.
-	events []string
+	events    []string
+	callOrder []string
 
 	// Knobs a test sets before calling the runtime.
 	warmErr, cloneErr, parkErr, resumeErr error
@@ -108,6 +109,10 @@ type fakeBackend struct {
 	// and answer every line with "<fence>:<line>", as a fiber would. The
 	// listener ends with the fiber.
 	serve bool
+	// onBirth, when set, runs without b.mu just before Clone or Resume
+	// returns its Fiber, so tests can deterministically deliver EXITED
+	// before the host assigns fb.Channel.
+	onBirth func(fence string)
 }
 
 func newFakeBackend(tier core.Tier) *fakeBackend {
@@ -134,6 +139,7 @@ func (b *fakeBackend) Warm(_ context.Context, spec backend.WarmSpec) (backend.Wa
 		return backend.Warm{}, b.warmErr
 	}
 	b.warms[spec.GrantUID] = spec
+	b.callOrder = append(b.callOrder, "warm "+spec.GrantUID)
 	b.nextPID++
 	w := b.warm
 	// Warms are named by grant, as Hyperlight's are, and told apart by
@@ -231,7 +237,14 @@ func (b *fakeBackend) Clone(_ context.Context, warmID string, spec backend.Fiber
 	}
 	b.nextPID++
 	b.fibers[spec.Fence] = &fakeFiber{spec: spec, alive: true, identity: identity, handoff: fd, ln: ln}
-	return backend.Fiber{ID: spec.Fence, PID: b.nextPID, Footprint: b.footprint, Channel: host}, nil
+	hook := b.onBirth
+	out := backend.Fiber{ID: spec.Fence, PID: b.nextPID, Footprint: b.footprint, Channel: host}
+	b.mu.Unlock()
+	if hook != nil {
+		hook(spec.Fence)
+	}
+	b.mu.Lock()
+	return out, nil
 }
 
 // listen serves a fake fiber's unix endpoint when serve is set.
@@ -334,6 +347,7 @@ func (b *fakeBackend) Resume(_ context.Context, spec backend.ResumeSpec) (backen
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.resumeCalls++
+	b.callOrder = append(b.callOrder, "resume "+spec.Fence)
 	if b.resumeErr != nil {
 		return backend.Fiber{}, b.resumeErr
 	}
@@ -341,10 +355,21 @@ func (b *fakeBackend) Resume(_ context.Context, spec backend.ResumeSpec) (backen
 	if err != nil {
 		return backend.Fiber{}, err
 	}
-	// A handoff resume's channel carries no record.
+	// A handoff resume's channel carries an identity record when spec.Identity
+	// is set (as on helper-backed sandboxes) and none otherwise.
 	host, fd, identity := (*os.File)(nil), -1, []byte(nil)
 	if spec.Handoff {
-		host, fd, identity, err = b.channel(backend.FiberSpec{}, true)
+		if spec.Identity != nil {
+			host, fd, identity, err = b.channel(backend.FiberSpec{
+				Generation: spec.Generation,
+				Fence:      spec.Fence,
+				Endpoint:   spec.Endpoint,
+				Session:    spec.Session,
+				Identity:   spec.Identity,
+			}, true)
+		} else {
+			host, fd, identity, err = b.channel(backend.FiberSpec{}, true)
+		}
 	}
 	if err != nil {
 		if ln != nil {
@@ -355,7 +380,14 @@ func (b *fakeBackend) Resume(_ context.Context, spec backend.ResumeSpec) (backen
 	rs := spec
 	b.nextPID++
 	b.fibers[spec.Fence] = &fakeFiber{resume: &rs, alive: true, identity: identity, handoff: fd, ln: ln}
-	return backend.Fiber{ID: spec.Fence, PID: b.nextPID, Footprint: b.footprint, Channel: host}, nil
+	hook := b.onBirth
+	out := backend.Fiber{ID: spec.Fence, PID: b.nextPID, Footprint: b.footprint, Channel: host}
+	b.mu.Unlock()
+	if hook != nil {
+		hook(spec.Fence)
+	}
+	b.mu.Lock()
+	return out, nil
 }
 
 func (b *fakeBackend) Kill(fiberID string) error {
@@ -771,6 +803,10 @@ func (m *poolMixin) discardedIDs() []string {
 type isolatorMixin struct{ isolates bool }
 
 func (m isolatorMixin) IsolatesTenants() bool { return m.isolates }
+
+type warmResumerMixin struct{ needsWarm bool }
+
+func (m warmResumerMixin) NeedsWarmForResume() bool { return m.needsWarm }
 
 type snapshotMixin struct{ format string }
 

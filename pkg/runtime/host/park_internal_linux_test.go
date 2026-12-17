@@ -585,7 +585,7 @@ func TestResume(t *testing.T) {
 					t.Fatalf("%d channels made, want one per incarnation", sb.pairs.Load())
 				}
 			}},
-		{name: "a handoff delta on a home that cannot hand off", be: func() backend.Backend { return newCodecBackend(core.TierCheckpoint) }, grant: g,
+		{name: "a handoff delta on a home that cannot hand off", be: func() backend.Backend { return newCodecBackend(core.TierCheckpoint) }, grant: g, resumeGrant: &handoffG,
 			ref: func(t *testing.T, f *parkFixture) string {
 				return manifestOnly(t, f, manifest{Fence: "g1/1/1", Backend: "fake", Handoff: true}, nil)
 			},
@@ -647,7 +647,7 @@ func TestResume(t *testing.T) {
 		{name: "a handoff delta whose channel the backend cannot make", be: func() backend.Backend {
 			sb := newSandboxBackend(core.TierSnapshot)
 			return sb
-		}, grant: g, mod: func(c *Config) { c.Handoff, c.HandoffKey = handoffRouter(), handoffKey },
+		}, grant: g, resumeGrant: &handoffG, mod: func(c *Config) { c.Handoff, c.HandoffKey = handoffRouter(), handoffKey },
 			ref: func(t *testing.T, f *parkFixture) string {
 				f.be.(*sandboxBackend).channelErr = errors.New("fake: netns gone")
 				return manifestOnly(t, f, manifest{Fence: "g1/1/1", Backend: "fake", Handoff: true}, nil)

@@ -77,6 +77,11 @@ type FiberHandle struct {
 	ID       string
 	Endpoint string // host:port or unix socket path
 	Pooled   bool   // born from a sandbox restored ahead of the clone
+
+	// Birth-time route metadata survives removal of the live route.
+	RoutingKey      string
+	ServerKeySHA256 string
+	ServerCertDER   string // DER in a string keeps FiberHandle comparable
 }
 
 // HandoffRouter is implemented by runtimes that route callers'

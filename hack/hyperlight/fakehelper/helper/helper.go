@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -28,10 +29,10 @@ import (
 // hypervisor, cpu). The fake has none of the last three.
 const Facts = "fakehelper/4 none none none"
 
-// Version is what `fakehelper --version` prints: the facts, then the line
-// that advertises it restores a template's snapshot given as
-// --template-dir (hack/hyperlight/PROTOCOL.md).
-const Version = Facts + "\ntemplate-dir"
+// Version is what `fakehelper --version` prints: the facts, then the
+// capability lines advertising --template-dir snapshot restore and
+// host-terminated TLS handoff (hack/hyperlight/PROTOCOL.md).
+const Version = Facts + "\ntemplate-dir\nhandoff"
 
 // SeedBytes is the seed every CLONE and RESUME carries, as hex.
 const SeedBytes = 32
@@ -62,6 +63,7 @@ type sandbox struct {
 	fence    string
 	endpoint string
 	ln       net.Listener
+	hs       *handoffServer
 
 	mu      sync.Mutex
 	counter uint64
@@ -174,45 +176,73 @@ func ServeTemplate(ctl net.Conn, log io.Writer, engine, template string) error {
 		}
 	}()
 	h.say("READY " + Facts)
-	sc := bufio.NewScanner(ctl)
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
+	lr := newLineReader(ctl)
+	var err error
+	for {
+		text, chFile, rerr := lr.next()
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				err = rerr
+			}
+			break
+		}
+		f := strings.Fields(text)
 		if len(f) == 0 {
+			if chFile != nil {
+				_ = chFile.Close()
+			}
 			continue
 		}
 		_, _ = fmt.Fprintf(log, "helper: < %s\n", redact(f))
 		switch f[0] {
 		case "CLONE", "RESUME":
 			if len(f) < 2 {
+				if chFile != nil {
+					_ = chFile.Close()
+				}
 				continue
 			}
-			b, err := parseIncarnation(f)
-			if err != nil {
-				h.say("ERROR %s %v", f[1], err)
+			b, perr := parseIncarnation(f)
+			if perr != nil {
+				if chFile != nil {
+					_ = chFile.Close()
+				}
+				h.say("ERROR %s %v", f[1], perr)
 				continue
 			}
 			h.mu.Lock()
 			h.births[f[1]] = false
 			h.mu.Unlock()
+			passed := chFile
+			chFile = nil
 			if f[0] == "CLONE" {
 				b.kind = "clone"
-				h.spawn(func() { h.clone(f[1], f[2], f[4], nil, b) })
+				h.spawn(func() { h.clone(f[1], f[2], f[4], nil, b, passed) })
 			} else {
 				b.kind = "resume"
-				h.spawn(func() { h.resume(f[1], f[2], f[3], b) })
+				h.spawn(func() { h.resume(f[1], f[2], f[3], b, passed) })
 			}
 		case "PARK":
+			if chFile != nil {
+				_ = chFile.Close()
+			}
 			if len(f) < 4 {
 				continue
 			}
 			h.spawn(func() { h.park(f[1], f[2], f[3] == "1") })
 		case "KILL":
+			if chFile != nil {
+				_ = chFile.Close()
+			}
 			if len(f) >= 2 {
 				h.kill(f[1], "exit:137")
 			}
+		default:
+			if chFile != nil {
+				_ = chFile.Close()
+			}
 		}
 	}
-	err := sc.Err()
 	close(h.stop)
 	h.mu.Lock()
 	h.stopped = true
@@ -259,7 +289,7 @@ func payloadNum(p []byte, key string) uint64 {
 	return n
 }
 
-func (h *Helper) clone(fence, endpoint, payloadHex string, st *state, born birth) {
+func (h *Helper) clone(fence, endpoint, payloadHex string, st *state, born birth, chFile *os.File) {
 	defer h.unborn(fence)
 	var payload []byte
 	if payloadHex != "-" {
@@ -269,6 +299,9 @@ func (h *Helper) clone(fence, endpoint, payloadHex string, st *state, born birth
 		select {
 		case <-time.After(time.Duration(d) * time.Millisecond):
 		case <-h.stop:
+			if chFile != nil {
+				_ = chFile.Close()
+			}
 			return
 		}
 	}
@@ -280,13 +313,25 @@ func (h *Helper) clone(fence, endpoint, payloadHex string, st *state, born birth
 		b.keptSeed = hex.EncodeToString(born.seed[:])
 	}
 	clear(born.seed[:])
-	_ = os.Remove(endpoint)
-	ln, err := net.Listen("unix", endpoint)
-	if err != nil {
-		h.say("ERROR %s bind: %v", fence, err)
-		return
+	if endpoint == "handoff" {
+		hs, err := openHandoff(chFile, fence, born.kind, born.generation, payload)
+		if err != nil {
+			h.say("ERROR %s handoff: %v", fence, err)
+			return
+		}
+		b.hs = hs
+	} else {
+		if chFile != nil {
+			_ = chFile.Close()
+		}
+		_ = os.Remove(endpoint)
+		ln, err := net.Listen("unix", endpoint)
+		if err != nil {
+			h.say("ERROR %s bind: %v", fence, err)
+			return
+		}
+		b.ln = ln
 	}
-	b.ln = ln
 	if st != nil {
 		b.counter, b.dirtied, b.gpuHash = st.Counter, st.Dirtied, st.GPUHash
 	}
@@ -319,7 +364,11 @@ func (h *Helper) clone(fence, endpoint, payloadHex string, st *state, born birth
 	if dev := payloadNum(payload, `"device_bytes"`); dev > 0 {
 		_ = b.engine("reserve " + strconv.FormatUint(dev, 10))
 	}
-	h.spawn(b.serve)
+	if b.hs != nil {
+		b.hs.startAccept(b)
+	} else {
+		h.spawn(b.serve)
+	}
 }
 
 func (b *sandbox) w() uint64 {
@@ -570,19 +619,49 @@ func isDecimal(s string) bool {
 	return true
 }
 
-// stopServing closes the endpoint. Clients already connected keep their
-// connection, as a parked guest's would until it is killed.
-func (b *sandbox) stopServing() {
-	_ = b.ln.Close()
-	_ = os.Remove(b.endpoint)
+// pauseServing stops accepting new connections before snapshot state is
+// captured, preserving a handoff channel so acceptance can resume if PARK
+// fails or after synchronous capture while awaiting KILL.
+func (b *sandbox) pauseServing() {
+	if b.hs != nil {
+		b.hs.pauseAccept()
+	}
+	if b.ln != nil {
+		_ = b.ln.Close()
+	}
+	if b.endpoint != "" && b.endpoint != "handoff" {
+		_ = os.Remove(b.endpoint)
+	}
+}
+
+func (b *sandbox) resumeHandoffServing() {
+	if b.hs == nil {
+		return
+	}
+	b.mu.Lock()
+	ended := b.ended
+	b.mu.Unlock()
+	if !ended {
+		b.hs.startAccept(b)
+	}
 }
 
 // end stops serving and cuts every client, so no goroutine of the
 // sandbox outlives it.
 func (b *sandbox) end() {
-	b.stopServing()
 	b.mu.Lock()
 	b.ended = true
+	b.mu.Unlock()
+	if b.hs != nil {
+		_ = b.hs.Close()
+	}
+	if b.ln != nil {
+		_ = b.ln.Close()
+	}
+	if b.endpoint != "" && b.endpoint != "handoff" {
+		_ = os.Remove(b.endpoint)
+	}
+	b.mu.Lock()
 	for c := range b.conns {
 		_ = c.Close()
 	}
@@ -621,25 +700,32 @@ func (h *Helper) park(fence, dir string, sync bool) {
 		h.say("ERROR %s unknown fiber", fence)
 		return
 	}
-	// Stop serving before the state is written.
-	b.stopServing()
+	// Pause serving before the state is written, preserving a handoff
+	// channel across helper-side failures and sync capture until KILL.
+	b.pauseServing()
 	b.mu.Lock()
 	st := state{Counter: b.counter, Dirtied: b.dirtied, KeepSeed: b.keptSeed != "", GPUHash: b.gpuHash}
 	b.mu.Unlock()
 	data, _ := json.Marshal(st)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		b.resumeHandoffServing()
 		h.say("ERROR %s %v", fence, err)
 		return
 	}
 	// A park costs what the guest dirtied; pad the file to say so.
 	pad := make([]byte, st.Dirtied)
 	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0o644); err != nil {
+		b.resumeHandoffServing()
 		h.say("ERROR %s %v", fence, err)
 		return
 	}
 	if err := os.WriteFile(filepath.Join(dir, "pages.bin"), pad, 0o644); err != nil {
+		b.resumeHandoffServing()
 		h.say("ERROR %s %v", fence, err)
 		return
+	}
+	if sync {
+		b.resumeHandoffServing()
 	}
 	h.say("PARKED %s %d", fence, st.Dirtied+uint64(len(data)))
 	if !sync {
@@ -647,17 +733,23 @@ func (h *Helper) park(fence, dir string, sync bool) {
 	}
 }
 
-func (h *Helper) resume(fence, dir, endpoint string, born birth) {
+func (h *Helper) resume(fence, dir, endpoint string, born birth, chFile *os.File) {
 	defer h.unborn(fence)
 	data, err := os.ReadFile(filepath.Join(dir, "state.json"))
 	if err != nil {
+		if chFile != nil {
+			_ = chFile.Close()
+		}
 		h.say("ERROR %s %v", fence, err)
 		return
 	}
 	var st state
 	if err := json.Unmarshal(data, &st); err != nil {
+		if chFile != nil {
+			_ = chFile.Close()
+		}
 		h.say("ERROR %s %v", fence, err)
 		return
 	}
-	h.clone(fence, endpoint, "-", &st, born)
+	h.clone(fence, endpoint, "-", &st, born, chFile)
 }

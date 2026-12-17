@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/Azure/fiberd/pkg/backend"
+	"github.com/Azure/fiberd/pkg/core"
 	"github.com/Azure/fiberd/pkg/handoff"
 )
 
@@ -107,16 +108,26 @@ func (r *Runtime) identityFor(grantUID string, callerCert []byte) (*backend.Iden
 		CallerPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: callerCert}))}, nil
 }
 
-// route gives a ready handoff fiber its routing key and returns the
-// endpoint its handle names, which is the router's address.
-func (r *Runtime) route(f *fiber) (string, error) {
-	if !f.handoff || r.cfg.Handoff == nil {
-		return f.endpoint, nil
+// registerBirth records the fiber before dispatch so a racing exit can
+// find it. The handle owns its route metadata; Deliver still waits for ready.
+func (r *Runtime) registerBirth(f *fiber) (core.FiberHandle, error) {
+	h := core.FiberHandle{ID: f.id, Endpoint: f.endpoint, Pooled: f.pooled}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if f.handoff && r.cfg.Handoff != nil {
+		id, ok := r.identities[f.grantUID]
+		if !ok {
+			return core.FiberHandle{}, fmt.Errorf("host: no handoff identity prepared for grant %s", f.grantUID)
+		}
+		key, err := r.cfg.Handoff.Add(f.id)
+		if err != nil {
+			return core.FiberHandle{}, fmt.Errorf("host: routing key for %s: %w", f.id, err)
+		}
+		h.Endpoint = r.cfg.Handoff.Advertise
+		h.RoutingKey, h.ServerKeySHA256, h.ServerCertDER = key, id.id.KeySHA256, string(id.id.Cert)
 	}
-	if _, err := r.cfg.Handoff.Add(f.id); err != nil {
-		return "", fmt.Errorf("host: routing key for %s: %w", f.id, err)
-	}
-	return r.cfg.Handoff.Advertise, nil
+	r.fibers[f.id] = f
+	return h, nil
 }
 
 func (r *Runtime) unroute(f *fiber) {
