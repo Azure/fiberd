@@ -19,18 +19,38 @@ Every message is one line. Fields are separated by single spaces, and no field c
 | `EXITED <fence> exit:<n>\|signal:<name>\|oom` | The fiber is gone. Sent for every end, asked for or not |
 | `W <fence> <bytes>` | The fiber's working set changed. `bytes` is what it dirtied since the warm snapshot |
 
-Before any of this, `helper --version` prints the same four facts on one line and exits. fiberd reads them at open and refuses a READY that disagrees. A helper that restores a template's snapshot (`--template-dir`, below) prints one more line after the facts, `template-dir`. fiberd gives `--template-dir` to no helper whose `--version` lacks that line, since one that ignored the flag would warm its own guest under the template's digest. fiberd reads the facts from the first line alone, so the line changes neither the facts nor the platform they are recorded as, and it ignores any other line.
+Before any of this, `helper --version` prints the same four facts on one line and exits. fiberd reads them at open and refuses a READY that disagrees. Capability lines may follow the facts, one per line: `template-dir` advertises that the helper restores a template's snapshot (`--template-dir`, below), and `handoff` advertises that it accepts a `SOCK_SEQPACKET` channel with `CLONE` and `RESUME` when `endpoint` is `handoff` and terminates TLS 1.3 on the host for connections passed over it. fiberd gives `--template-dir` or a handoff grant to no helper whose `--version` lacks the capability. fiberd reads the facts from the first line alone, so capability lines change neither the facts nor the platform they are recorded as, and it ignores any other line.
 
 ## fiberd -> helper
 
 | line | meaning |
 | --- | --- |
-| `CLONE <fence> <endpoint> <deadline_ms> <payload-hex\|-> <generation> <seed-hex>` | Make a fiber from the warm snapshot, tell it who it is, and serve on `endpoint` (a unix socket path) within the deadline. The payload is delivered to the guest as data |
-| `PARK <fence> <dir> <0\|1>` | Close the endpoint and write the fiber's state into `dir`. With `1` (sync) keep the fiber alive afterwards until `KILL`, with `0` end it |
-| `RESUME <fence> <dir> <endpoint> <deadline_ms> <generation> <seed-hex>` | Make a fiber from the state in `dir`, tell it who it is, and serve on `endpoint` under the new fence |
+| `CLONE <fence> <endpoint> <deadline_ms> <payload-hex\|-> <generation> <seed-hex>` | Make a fiber from the warm snapshot, tell it who it is, and serve on `endpoint` (a unix socket path, or `handoff` with a `SOCK_SEQPACKET` channel passed via `SCM_RIGHTS`) within the deadline. The payload is delivered to the guest as data |
+| `PARK <fence> <dir> <0\|1>` | Stop accepting on the endpoint and write the fiber's state into `dir`. With `1` (sync) keep the fiber alive afterwards until `KILL`, with `0` end it |
+| `RESUME <fence> <dir> <endpoint> <deadline_ms> <generation> <seed-hex>` | Make a fiber from the state in `dir`, tell it who it is, and serve on `endpoint` (a unix socket path, or `handoff` with a fresh `SOCK_SEQPACKET` channel passed via `SCM_RIGHTS`) under the new fence |
 | `KILL <fence>` | End the fiber |
 
 `generation` is fiberd's count of the fiber's lineage, 1 for a clone of the warm snapshot and the parked generation plus one for a resume. `seed-hex` is 32 bytes of fresh entropy, drawn per line and zeroed by fiberd once written. The helper hands both, with the fence, to the guest's `Incarnate(generation, fence, seed)` before it binds the endpoint, so a sandbox restored from a snapshot reseeds before anything can reach it, and a guest that refuses the call is an `ERROR`. The helper logs every command line it reads, with the seed and the payload shown by size (`seed:32B`, `payload:14B`), never by value.
+
+### Handoff channel contract (`endpoint = handoff`)
+
+When `endpoint` is `handoff` on `CLONE` or `RESUME` (sent only to helpers whose `--version` advertises `handoff`), fiberd creates a `SOCK_SEQPACKET` pair, queues one incarnation record on the helper's end before sending the command, and passes that descriptor via `SCM_RIGHTS` attached to the first byte of the `CLONE` or `RESUME` line on `fd 3` (`MSG_CMSG_CLOEXEC` required on receive so descriptors never leak to children, and `CtlReader` implementations must read line-by-line without coalescing `SCM_RIGHTS` across adjacent lines).
+
+1. **Initial `'i'` identity record.** Before answering `CLONED`, the helper reads one `SOCK_SEQPACKET` datagram (up to 64 KiB) from the passed channel. It begins with ASCII `'i'` followed by 11 NUL-terminated (`\0`) fields (`pkg/backend/record.go`):
+   - `generation` (decimal string; must equal the command's `<generation>`),
+   - `kind` (`"clone"` on `CLONE`, `"resume"` on `RESUME`),
+   - `fence` (must equal the command's `<fence>`),
+   - `endpoint` (`"handoff"`),
+   - `payload-hex` (`"-"` or hex),
+   - `session` (`"-"` or session ID),
+   - `server_key_pem` (PKCS#8 Ed25519 private key PEM for the grant),
+   - `server_cert_pem` (self-signed `*.fiberd` X.509 certificate PEM),
+   - `caller_x5t_s256` (RFC 8705 base64url SHA-256 of the bound caller leaf DER),
+   - `caller_cert_pem` (single-certificate PEM of that caller leaf, whose DER SHA-256 must match `caller_x5t_s256`),
+   - `seed-hex` (64 hex characters).
+   Any mismatch, missing identity field, trailing bytes, or extra certificate in `caller_cert_pem` must fail the `CLONE` or `RESUME` with `ERROR <fence> ...`, and the helper zeroes its record buffer after parsing.
+2. **Host-side TLS 1.3 termination and key isolation.** Private keys and caller certificates stay in host helper memory alone: they are never passed into guest memory, written to logs, or included in `PARK` directories. The helper configures a TLS 1.3 server presenting `server_cert_pem`/`server_key_pem`, disables TLS session resumption (so every connection proves possession of the caller's private key), requires a client certificate, and verifies that the presented leaf DER matches `caller_cert_pem` (`caller_x5t_s256`) with a valid TLS 1.3 CertificateVerify signature.
+3. **Accepted socket delivery.** After `CLONED <fence>`, each caller TCP socket routed by SNI on fiberd's handoff listener arrives as one `SOCK_SEQPACKET` message on the same channel with one TCP socket descriptor in `SCM_RIGHTS` and a 1-byte (`0x00` or `'c'`) or 9-byte (`'c'` + big-endian uint64 sequence) payload. After completing the bounded TLS 1.3 handshake on the host, the helper splices decrypted plaintext to and from the guest's loopback listener (resetting the guest socket rather than sending a clean EOF if the caller disconnects without TLS `close_notify`). On `KILL`, the helper closes the channel before exiting. On `PARK`, the helper pauses accepting on the preserved channel while capturing state, restoring acceptance if capture fails or after synchronous capture (`sync=1`) completes while awaiting `KILL` (so a host-side manifest or `fsync` rollback leaves the surviving sandbox reachable without a rollback message), and closing the channel on asynchronous capture (`sync=0`) or subsequent `KILL`.
 
 ## What fiberd guarantees the helper
 

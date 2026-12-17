@@ -28,7 +28,7 @@ flowchart TB
 | proc | yes | yes | yes | The home's network namespace |
 | runc | yes | relayed by fiberd | yes | Its grant's namespace, loopback only |
 | gVisor | yes | relayed by fiberd | no | None (`--network=none`) |
-| Hyperlight | yes | relayed by fiberd | no | None, the helper serves the socket |
+| Hyperlight | yes | relayed by fiberd | yes (helper `--version` `handoff`) | None, the helper serves the socket or handoff TLS |
 
 - **runc.** A grant's network namespace holds only the loopback ([user-namespaces.md](user-namespaces.md)), so no caller could dial a port the fiber binds. fiberd relays its TCP endpoint instead.
 - **gVisor.** The grant's run directory appears at `/host` in the sandbox, and `--host-uds=all` lets the workload serve a unix socket there.
