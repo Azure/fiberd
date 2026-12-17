@@ -46,6 +46,7 @@ type fakeRuntime struct {
 	parkRef bool
 	shared  bool // fibers share the host kernel, so not an isolating runtime
 	routes  bool // routes connections to fibers (core.HandoffRouter)
+	handle  core.FiberHandle
 	// workspaces gives fibers a workspace (core.WorkspaceHolder).
 	workspaces bool
 	// noRef makes Park return neither a ref nor an error.
@@ -89,7 +90,9 @@ func (f fakeRuntime) Clone(_ context.Context, spec core.CloneSpec) (core.FiberHa
 	if f.fail != nil {
 		return core.FiberHandle{}, f.fail
 	}
-	return core.FiberHandle{ID: spec.Fence.String(), Endpoint: "127.0.0.1:1"}, nil
+	h := f.handle
+	h.ID, h.Endpoint = spec.Fence.String(), "127.0.0.1:1"
+	return h, nil
 }
 
 func testHealth(kind string) *core.SourceHealth {
@@ -293,6 +296,13 @@ func TestCloneOutcomes(t *testing.T) {
 				a.OnExit(context.Background(), core.FiberExit{FiberID: "g1/1/1", Reason: "oom"})
 			},
 			token: "g1", want: core.OK},
+		{name: "birth metadata survives route removal", health: "up", tier: core.TierCheckpoint, grants: []core.Grant{g1},
+			setup: func(t *testing.T, a *core.Core) {
+				a.Runtime = fakeRuntime{tier: core.TierCheckpoint,
+					handle: core.FiberHandle{RoutingKey: "birth", ServerKeySHA256: "pin", ServerCertDER: "cert"}}
+				a.OnExit(context.Background(), core.FiberExit{FiberID: "g1/1/1", Reason: "exit"})
+			},
+			token: "g1", want: core.OK, wantRoute: "birth"},
 		{name: "a verifier that cannot decide is shed, not unauthenticated", health: "up", tier: core.TierCheckpoint, grants: []core.Grant{g1},
 			setup: func(t *testing.T, a *core.Core) { a.Verify = acceptVerifier{down: true} },
 			token: "g1", want: core.Shed, wantErr: core.ErrVerifyUnavailable},

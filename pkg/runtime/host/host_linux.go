@@ -1753,21 +1753,17 @@ func (r *Runtime) start(ctx context.Context, z *warm, spec core.CloneSpec, p *po
 	f := &fiber{id: spec.Fence.String(), grantUID: spec.Grant.UID, session: spec.Session, cg: leaf, endpoint: url, port: port, sock: sock, birth: spec.Fence.String(),
 		generation: 1, budget: spec.Grant.WBudgetBytes, devMax: spec.Grant.DeviceBudget.Bytes,
 		quota: deltaQuota(spec.Grant), handoff: handoff, relay: rl, ws: ws, done: make(chan struct{}), pooled: p != nil}
-	// Registered before the backend answers so an exit that races the
-	// reply is not lost.
-	r.mu.Lock()
-	r.fibers[f.id] = f
-	r.mu.Unlock()
+	h, err := r.registerBirth(f)
 	fspec := backend.FiberSpec{
 		Fence: f.id, Endpoint: bind, CgroupFD: int(lfd.Fd()), Deadline: spec.Deadline,
 		Payload: spec.Payload, Session: spec.Session, Generation: f.generation, OwnPIDNS: true, Identity: identity,
 		Workspace: ws.root(),
 	}
 	var fb backend.Fiber
-	if p != nil {
+	if err == nil && p != nil {
 		p.spent = true
 		fb, err = r.pooler().Bind(ctx, p.id, fspec)
-	} else {
+	} else if err == nil {
 		refused := r.pidsHits(z.cg)
 		if fb, err = r.be.Clone(ctx, z.id, fspec); err != nil {
 			err = r.pidsPressure(z.cg, refused, spec.Grant.UID, err)
@@ -1777,6 +1773,7 @@ func (r *Runtime) start(ctx context.Context, z *warm, spec core.CloneSpec, p *po
 		r.mu.Lock()
 		if r.fibers[f.id] == f {
 			delete(r.fibers, f.id)
+			r.unroute(f)
 		}
 		r.mu.Unlock()
 		if rl != nil {
@@ -1785,6 +1782,13 @@ func (r *Runtime) start(ctx context.Context, z *warm, spec core.CloneSpec, p *po
 		ws.remove()
 		r.freeSocket(sock, f.id)
 		r.freePort(port, f.id)
+		if p != nil && !p.spent {
+			if f.devMax > 0 {
+				r.endDevice(f.grantUID, f.id)
+			}
+			giveUp()
+			return core.FiberHandle{}, err
+		}
 		if p != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			// The backend kills a sandbox it could not bind or start in
 			// time, reporting a pooled one's end under its pooled id, and
@@ -1816,12 +1820,7 @@ func (r *Runtime) start(ctx context.Context, z *warm, spec core.CloneSpec, p *po
 		if fb.Channel != nil {
 			_ = fb.Channel.Close()
 		}
-		return core.FiberHandle{ID: f.id, Endpoint: f.endpoint, Pooled: f.pooled}, nil
-	}
-	ep, err := r.route(f)
-	if err != nil {
-		_ = r.Release(ctx, f.id, false)
-		return core.FiberHandle{}, err
+		return h, nil
 	}
 	if r.afterRoute != nil {
 		r.afterRoute(f.id)
@@ -1829,15 +1828,14 @@ func (r *Runtime) start(ctx context.Context, z *warm, spec core.CloneSpec, p *po
 	r.mu.Lock()
 	if r.fibers[f.id] != f {
 		r.mu.Unlock()
-		r.unroute(f)
-		return core.FiberHandle{ID: f.id, Endpoint: ep, Pooled: f.pooled}, nil
+		return h, nil
 	}
 	f.pid = fb.PID
 	f.base = fb.Footprint
-	f.endpoint = ep
+	f.endpoint = h.Endpoint
 	f.ready = true
 	r.mu.Unlock()
-	return core.FiberHandle{ID: f.id, Endpoint: f.endpoint, Pooled: f.pooled}, nil
+	return h, nil
 }
 
 // manifest sits beside the images so a delta is self-describing.
@@ -2422,9 +2420,7 @@ func (r *Runtime) resume(ctx context.Context, spec core.CloneSpec) (core.FiberHa
 	f := &fiber{id: spec.Fence.String(), grantUID: spec.Grant.UID, session: spec.Session, cg: leaf, port: port, sock: sock, birth: birth.String(),
 		generation: m.Generation + 1, endpoint: served, budget: spec.Grant.WBudgetBytes, devMax: spec.Grant.DeviceBudget.Bytes,
 		quota: deltaQuota(spec.Grant), handoff: m.Handoff, relay: rl, ws: ws, done: make(chan struct{})}
-	r.mu.Lock()
-	r.fibers[f.id] = f
-	r.mu.Unlock()
+	h, err := r.registerBirth(f)
 	// A backend that links the engine per fiber may resume with no warm
 	// instance here, so the spec names the engine too.
 	enginePath := ""
@@ -2432,14 +2428,20 @@ func (r *Runtime) resume(ctx context.Context, spec core.CloneSpec) (core.FiberHa
 		enginePath = r.enginePath(spec.Grant.UID)
 	}
 	refused := r.pidsHits(gcg)
-	fb, err := r.be.Resume(ctx, backend.ResumeSpec{Dir: dir, Fence: f.id, Endpoint: bind, CgroupFD: int(lfd.Fd()), Deadline: spec.Deadline,
-		WarmID: spec.Grant.UID, RangeKey: rangeKey(spec.Grant), WorkDir: workDir, Session: spec.Session, Generation: f.generation, Handoff: m.Handoff,
-		Identity: identity, Workspace: ws.root(), EnginePath: enginePath})
+	var fb backend.Fiber
+	if err == nil {
+		fb, err = r.be.Resume(ctx, backend.ResumeSpec{Dir: dir, Fence: f.id, Endpoint: bind, CgroupFD: int(lfd.Fd()), Deadline: spec.Deadline,
+			WarmID: spec.Grant.UID, RangeKey: rangeKey(spec.Grant), WorkDir: workDir, Session: spec.Session, Generation: f.generation, Handoff: m.Handoff,
+			Identity: identity, Workspace: ws.root(), EnginePath: enginePath})
+		if err != nil {
+			err = r.pidsPressure(gcg, refused, spec.Grant.UID, err)
+		}
+	}
 	if err != nil {
-		err = r.pidsPressure(gcg, refused, spec.Grant.UID, err)
 		r.mu.Lock()
 		if r.fibers[f.id] == f {
 			delete(r.fibers, f.id)
+			r.unroute(f)
 		}
 		r.mu.Unlock()
 		if rl != nil {
@@ -2471,12 +2473,7 @@ func (r *Runtime) resume(ctx context.Context, spec core.CloneSpec) (core.FiberHa
 		if fb.Channel != nil {
 			_ = fb.Channel.Close()
 		}
-		return core.FiberHandle{ID: f.id, Endpoint: f.endpoint}, nil
-	}
-	ep, err := r.route(f)
-	if err != nil {
-		_ = r.Release(ctx, f.id, false)
-		return core.FiberHandle{}, err
+		return h, nil
 	}
 	if r.afterRoute != nil {
 		r.afterRoute(f.id)
@@ -2484,8 +2481,7 @@ func (r *Runtime) resume(ctx context.Context, spec core.CloneSpec) (core.FiberHa
 	r.mu.Lock()
 	if r.fibers[f.id] != f {
 		r.mu.Unlock()
-		r.unroute(f)
-		return core.FiberHandle{ID: f.id, Endpoint: ep}, nil
+		return h, nil
 	}
 	f.pid = fb.PID
 	if fb.Footprint > m.WUsed {
@@ -2493,11 +2489,11 @@ func (r *Runtime) resume(ctx context.Context, spec core.CloneSpec) (core.FiberHa
 		// its park, so its W carries on from there rather than from 0.
 		f.base = fb.Footprint - m.WUsed
 	}
-	f.endpoint = ep
+	f.endpoint = h.Endpoint
 	f.ready = true
 	r.mu.Unlock()
 	log.Printf("host: resumed %s from %s pid=%d", f.id, dir, fb.PID)
-	return core.FiberHandle{ID: f.id, Endpoint: f.endpoint}, nil
+	return h, nil
 }
 
 // merge rebuilds the full checkpoint in dir from its delta and the

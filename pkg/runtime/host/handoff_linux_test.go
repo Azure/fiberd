@@ -465,6 +465,12 @@ func TestEarlyExitRacesCloneAndResume(t *testing.T) {
 				if handle.ID != targetID {
 					t.Fatalf("handle.ID = %q, want %q", handle.ID, targetID)
 				}
+				if handle.Endpoint != r.cfg.Handoff.Advertise {
+					t.Fatalf("handoff endpoint = %q, want %q", handle.Endpoint, r.cfg.Handoff.Advertise)
+				}
+				if handle.RoutingKey == "" || handle.ServerKeySHA256 == "" || handle.ServerCertDER == "" {
+					t.Fatal("handoff handle lost its birth-time routing or TLS metadata")
+				}
 				if _, _, _, ok := r.HandoffRoute(targetID); ok {
 					t.Fatalf("stale HandoffRoute remained for %s", targetID)
 				}
