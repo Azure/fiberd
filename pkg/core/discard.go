@@ -42,11 +42,8 @@ func (a *Core) Discard(ctx context.Context, req DiscardRequest) (StatusCode, err
 	if err != nil {
 		return code, err
 	}
-	// An expired grant is refused as Admit refuses it. Verify does not
-	// check the lease, and the admitted grant's lease is the one that
-	// counts once the home holds it.
-	if g.Expired(a.Ledger.Now()) {
-		return a.missCode(ErrGrantExpired), ErrGrantExpired
+	if code, err := a.checkDiscardGrant(g); err != nil {
+		return code, err
 	}
 	// A named session is filed under the grant's tenant, so a grant
 	// without one has nothing to discard. Refused as Clone refuses it.
@@ -55,6 +52,11 @@ func (a *Core) Discard(ctx context.Context, req DiscardRequest) (StatusCode, err
 	}
 	hold := a.Ledger.holdSession(g.UID, req.Session)
 	defer hold.release()
+	// The grant may have expired or been removed while waiting for the gate.
+	// Grant removal does not take this gate, so a discard past this check may finish.
+	if code, err := a.checkDiscardGrant(g); err != nil {
+		return code, err
+	}
 	fence := Fence{GrantUID: g.UID, Epoch: a.Ledger.Epoch()}
 	st, ref, known := a.Ledger.SessionState(g.UID, req.Session)
 	switch {
@@ -76,6 +78,17 @@ func (a *Core) Discard(ctx context.Context, req DiscardRequest) (StatusCode, err
 		a.notify()
 	}
 	return a.discardRemote(ctx, g, fence, req.Session)
+}
+
+func (a *Core) checkDiscardGrant(g Grant) (StatusCode, error) {
+	now := a.Ledger.Now()
+	if g.Expired(now) {
+		return a.missCode(ErrGrantExpired), ErrGrantExpired
+	}
+	if a.Revoked != nil && a.Revoked.Denied(g.UID, g.LeaseExpiry, now) {
+		return a.missCode(ErrGrantRevoked), fmt.Errorf("%w: %s", ErrGrantRevoked, g.UID)
+	}
+	return OK, nil
 }
 
 // authenticate verifies a token as Clone's frontend does: the signature, the

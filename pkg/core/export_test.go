@@ -58,3 +58,13 @@ func SessionGates(l *Ledger) int {
 	defer l.mu.Unlock()
 	return len(l.perSession)
 }
+
+// HoldSession lets a test hold the gate and see when another call queues.
+func HoldSession(l *Ledger, grantUID, session string) (release func(), waiting func() bool) {
+	hold := l.holdSession(grantUID, session)
+	return hold.release, func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return hold.gate.refs > 1
+	}
+}

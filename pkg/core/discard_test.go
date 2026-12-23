@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -63,9 +64,10 @@ func TestDiscard(t *testing.T) {
 	ctx := context.Background()
 
 	type homes struct {
-		a, b   *core.Core
-		ra, rb *discardRuntime
-		st     *store
+		a, b         *core.Core
+		ra, rb       *discardRuntime
+		st           *store
+		whileWaiting func()
 	}
 	clone := func(t *testing.T, a *core.Core, token string) core.CloneResponse {
 		t.Helper()
@@ -84,6 +86,19 @@ func TestDiscard(t *testing.T) {
 		}
 		return "delta-" + a.NodeID + "-" + r.FiberID
 	}
+	enableRevocation := func(t *testing.T, a *core.Core) {
+		t.Helper()
+		r, err := core.OpenRevoked(filepath.Join(t.TempDir(), "revoked.json"), time.Hour, a.Ledger.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Revoked = r
+	}
+	removeGrant := func(t *testing.T, a *core.Core, uid string) {
+		t.Helper()
+		enableRevocation(t, a)
+		a.Remove(ctx, uid)
+	}
 
 	cases := []struct {
 		name string
@@ -98,6 +113,7 @@ func TestDiscard(t *testing.T) {
 		wantErr    error
 		wantState  string // S under ga on A afterwards
 		wantStored bool   // acme's S is still in the store
+		noGate     bool   // validation must reject before taking a session gate
 		// wantDropped: A's runtime was told to drop a local delta.
 		wantDropped bool
 		wantRetired bool // A withdrew the copy it published
@@ -130,7 +146,7 @@ func TestDiscard(t *testing.T) {
 		{name: "a request without a session is invalid", empty: true,
 			wantCode: core.Invalid, wantState: "gone"},
 		{name: "a grant without a tenant is refused", token: "gn",
-			wantCode: core.NeedsTier, wantErr: core.ErrNoTenant, wantState: "gone"},
+			wantCode: core.NeedsTier, wantErr: core.ErrNoTenant, wantState: "gone", noGate: true},
 		{name: "a session nowhere is not found",
 			wantCode: core.NotFound, wantErr: core.ErrSessionUnknown, wantState: "gone"},
 		{name: "another tenant's session is not found, and stays", token: "gx",
@@ -142,7 +158,47 @@ func TestDiscard(t *testing.T) {
 				h.ra.findErr = errors.New("the store must not be asked")
 				return ""
 			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantExpired, wantState: "gone", wantStored: true, noGate: true},
+		{name: "a lease expiring at the session gate leaves the published copy alone", token: "ge",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.b, "gb")
+				h.ra.findErr = errors.New("the store must not be asked")
+				h.a.Ledger.Now = func() time.Time { return expired.LeaseExpiry.Add(-time.Second) }
+				h.whileWaiting = func() {
+					h.a.Ledger.Now = func() time.Time { return expired.LeaseExpiry.Add(time.Second) }
+				}
+				return ""
+			},
 			wantCode: core.DeferredFallback, wantErr: core.ErrGrantExpired, wantState: "gone", wantStored: true},
+		{name: "a removed grant is refused before the tenant check", token: "gn",
+			setup: func(t *testing.T, h *homes) string {
+				enableRevocation(t, h.a)
+				h.a.Remove(ctx, untenanted.UID)
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", noGate: true},
+		{name: "a grant removed at the session gate leaves the published copy alone",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.b, "gb")
+				enableRevocation(t, h.a)
+				h.whileWaiting = func() { h.a.Remove(ctx, ga.UID) }
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", wantStored: true},
+		{name: "a removed grant cannot discard a local parked session",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.a, "ga")
+				removeGrant(t, h.a, ga.UID)
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "parked", wantStored: true},
+		{name: "a removed grant cannot discard a session published by another home",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.b, "gb")
+				removeGrant(t, h.a, ga.UID)
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", wantStored: true},
 		{name: "a token for another caller is refused", token: "gc", thumbprint: "jkt-other",
 			wantCode: core.Unauthenticated, wantErr: core.ErrCallerMismatch, wantState: "gone"},
 		{name: "a store that cannot withdraw the published copy refuses and keeps the session",
@@ -184,10 +240,18 @@ func TestDiscard(t *testing.T) {
 			if session == "" && !tc.empty {
 				session = "S"
 			}
-			code, err := a.Discard(ctx, core.DiscardRequest{GrantJWT: []byte(token), Session: session, CallerThumbprint: tc.thumbprint})
+			req := core.DiscardRequest{GrantJWT: []byte(token), Session: session, CallerThumbprint: tc.thumbprint}
+			var code core.StatusCode
+			var err error
+			if tc.noGate || h.whileWaiting != nil {
+				code, err = discardWithHeldGate(t, a, token, req, h.whileWaiting)
+			} else {
+				code, err = a.Discard(ctx, req)
+			}
 			if code != tc.wantCode {
 				t.Fatalf("Discard = %d %v, want %d", code, err, tc.wantCode)
 			}
+
 			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Discard err = %v, want %v", err, tc.wantErr)
 			}
@@ -224,5 +288,46 @@ func TestDiscard(t *testing.T) {
 				t.Fatalf("clone S after the discard = %v, want CREATE", r.Kind)
 			}
 		})
+	}
+}
+
+func discardWithHeldGate(t *testing.T, a *core.Core, uid string, req core.DiscardRequest, whileWaiting func()) (core.StatusCode, error) {
+	t.Helper()
+	release, waiting := core.HoldSession(a.Ledger, uid, req.Session)
+	defer release()
+	type result struct {
+		code core.StatusCode
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, err := a.Discard(t.Context(), req)
+		done <- result{code, err}
+	}()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case r := <-done:
+			if whileWaiting != nil {
+				t.Fatalf("Discard returned before waiting for the session gate: %v", r.err)
+			}
+			return r.code, r.err
+		case <-tick.C:
+			if !waiting() {
+				continue
+			}
+			if whileWaiting == nil {
+				t.Fatal("Discard waited for the session gate before rejecting the grant")
+			}
+			whileWaiting()
+			release()
+			tick.Stop()
+			whileWaiting = nil
+		case <-deadline.C:
+			t.Fatal("timed out waiting for Discard")
+		}
 	}
 }
