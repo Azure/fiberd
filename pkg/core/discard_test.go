@@ -3,6 +3,7 @@ package core_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -84,6 +85,19 @@ func TestDiscard(t *testing.T) {
 		}
 		return "delta-" + a.NodeID + "-" + r.FiberID
 	}
+	enableRevocation := func(t *testing.T, a *core.Core) {
+		t.Helper()
+		r, err := core.OpenRevoked(filepath.Join(t.TempDir(), "revoked.json"), time.Hour, a.Ledger.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Revoked = r
+	}
+	removeGrant := func(t *testing.T, a *core.Core, uid string) {
+		t.Helper()
+		enableRevocation(t, a)
+		a.Remove(ctx, uid)
+	}
 
 	cases := []struct {
 		name string
@@ -98,6 +112,7 @@ func TestDiscard(t *testing.T) {
 		wantErr    error
 		wantState  string // S under ga on A afterwards
 		wantStored bool   // acme's S is still in the store
+		noGate     bool   // validation must reject before taking a session gate
 		// wantDropped: A's runtime was told to drop a local delta.
 		wantDropped bool
 		wantRetired bool // A withdrew the copy it published
@@ -130,7 +145,7 @@ func TestDiscard(t *testing.T) {
 		{name: "a request without a session is invalid", empty: true,
 			wantCode: core.Invalid, wantState: "gone"},
 		{name: "a grant without a tenant is refused", token: "gn",
-			wantCode: core.NeedsTier, wantErr: core.ErrNoTenant, wantState: "gone"},
+			wantCode: core.NeedsTier, wantErr: core.ErrNoTenant, wantState: "gone", noGate: true},
 		{name: "a session nowhere is not found",
 			wantCode: core.NotFound, wantErr: core.ErrSessionUnknown, wantState: "gone"},
 		{name: "another tenant's session is not found, and stays", token: "gx",
@@ -142,7 +157,57 @@ func TestDiscard(t *testing.T) {
 				h.ra.findErr = errors.New("the store must not be asked")
 				return ""
 			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantExpired, wantState: "gone", wantStored: true, noGate: true},
+		{name: "a lease expiring at the session gate leaves the published copy alone", token: "ge",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.b, "gb")
+				h.ra.findErr = errors.New("the store must not be asked")
+				h.a.Ledger.Now = func() time.Time {
+					if core.SessionGates(h.a.Ledger) != 0 {
+						return expired.LeaseExpiry.Add(time.Second)
+					}
+					return expired.LeaseExpiry.Add(-time.Second)
+				}
+				return ""
+			},
 			wantCode: core.DeferredFallback, wantErr: core.ErrGrantExpired, wantState: "gone", wantStored: true},
+		{name: "a removed grant is refused before the tenant check", token: "gn",
+			setup: func(t *testing.T, h *homes) string {
+				enableRevocation(t, h.a)
+				h.a.Remove(ctx, untenanted.UID)
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", noGate: true},
+		{name: "a grant removed at the session gate leaves the published copy alone",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.b, "gb")
+				enableRevocation(t, h.a)
+				// Remove the grant on the first clock read under the gate.
+				now := h.a.Ledger.Now
+				h.a.Ledger.Now = func() time.Time {
+					if core.SessionGates(h.a.Ledger) != 0 {
+						h.a.Ledger.Now = now
+						h.a.Remove(ctx, ga.UID)
+					}
+					return now()
+				}
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", wantStored: true},
+		{name: "a removed grant cannot discard a local parked session",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.a, "ga")
+				removeGrant(t, h.a, ga.UID)
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "parked", wantStored: true},
+		{name: "a removed grant cannot discard a session published by another home",
+			setup: func(t *testing.T, h *homes) string {
+				park(t, h.b, "gb")
+				removeGrant(t, h.a, ga.UID)
+				return ""
+			},
+			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", wantStored: true},
 		{name: "a token for another caller is refused", token: "gc", thumbprint: "jkt-other",
 			wantCode: core.Unauthenticated, wantErr: core.ErrCallerMismatch, wantState: "gone"},
 		{name: "a store that cannot withdraw the published copy refuses and keeps the session",
@@ -176,6 +241,15 @@ func TestDiscard(t *testing.T) {
 			detail := ""
 			if tc.setup != nil {
 				detail = tc.setup(t, h)
+			}
+			if tc.noGate {
+				now := a.Ledger.Now
+				a.Ledger.Now = func() time.Time {
+					if core.SessionGates(a.Ledger) != 0 {
+						t.Fatal("Discard checked the grant under a session gate")
+					}
+					return now()
+				}
 			}
 			token, session := tc.token, tc.session
 			if token == "" {
