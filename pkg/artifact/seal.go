@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -198,9 +199,22 @@ func sealDirWith(src, dst string, dk []byte, h sealHeader) error {
 // each file's header and returns the domain key it opens under. All
 // files must carry one context.
 func openDirWith(dir string, keyFor func(sealHeader) ([]byte, error)) (SealContext, error) {
-	names, err := pushableNames(dir)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return SealContext{}, err
+	}
+	var names []string
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			return SealContext{}, fmt.Errorf("%w: unexpected symlink entry %q", ErrSealed, e.Name())
+		}
+		if strings.HasSuffix(e.Name(), ".log") || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			return SealContext{}, fmt.Errorf("%w: unexpected non-regular entry %q", ErrSealed, e.Name())
+		}
+		names = append(names, e.Name())
 	}
 	if len(names) == 0 {
 		return SealContext{}, fmt.Errorf("%w: nothing sealed in %s", ErrSealed, dir)
@@ -347,6 +361,13 @@ func readSealHeader(r *bufio.Reader) (sealHeader, []byte, error) {
 // sum, when set, sees the plaintext as it is written. On error dst may
 // hold a partial plaintext, and the caller removes it.
 func openFile(src, dst, name string, keyFor func(sealHeader) ([]byte, error), sum hash.Hash) (h sealHeader, err error) {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return h, err
+	}
+	if !info.Mode().IsRegular() {
+		return h, fmt.Errorf("%w: %s is not a regular file", ErrSealed, name)
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return h, err

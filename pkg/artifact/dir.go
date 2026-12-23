@@ -1,16 +1,19 @@
 package artifact
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -31,9 +34,10 @@ import (
 // registry (see fileregistry.go); every function here takes either.
 
 const (
-	ArtifactTypeDelta  = "application/vnd.fiberd.delta.v1"
-	ArtifactTypeParent = "application/vnd.fiberd.parent.v1"
-	mediaTypeFile      = "application/vnd.fiberd.file.v1"
+	ArtifactTypeDelta   = "application/vnd.fiberd.delta.v1"
+	ArtifactTypeParent  = "application/vnd.fiberd.parent.v1"
+	mediaTypeFile       = "application/vnd.fiberd.file.v1"
+	maxDirManifestBytes = 4 << 20
 
 	AnnotationWBytes  = "io.fiberd.w_bytes"
 	AnnotationParent  = "io.fiberd.parent_sha256"
@@ -62,19 +66,15 @@ func PushDir(ctx context.Context, dir, ref, artifactType string, annotations map
 		return "", err
 	}
 	defer func() { _ = fs.Close() }()
-	entries, err := os.ReadDir(dir)
+	names, err := pushableNames(dir)
 	if err != nil {
 		return "", err
 	}
-	var names []string
-	for _, e := range entries {
-		if pushable(e) {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names)
 	var layers []ocispec.Descriptor
 	for _, n := range names {
+		if err := checkEntryName(n); err != nil {
+			return "", fmt.Errorf("artifact: push %s: %w", ref, err)
+		}
 		d, err := fs.Add(ctx, n, mediaTypeFile, n)
 		if err != nil {
 			return "", err
@@ -122,8 +122,75 @@ type Located struct {
 	Files        []File
 }
 
+func isEmptyJSONDescriptor(d ocispec.Descriptor) bool {
+	return d.MediaType == ocispec.MediaTypeEmptyJSON &&
+		d.Digest == ocispec.DescriptorEmptyJSON.Digest &&
+		d.Size == ocispec.DescriptorEmptyJSON.Size &&
+		len(d.Annotations) == 0 && len(d.URLs) == 0 &&
+		(len(d.Data) == 0 || bytes.Equal(d.Data, ocispec.DescriptorEmptyJSON.Data)) &&
+		d.Platform == nil && d.ArtifactType == ""
+}
+
+func validateDirManifestDescriptor(desc ocispec.Descriptor) error {
+	if desc.MediaType != "" && desc.MediaType != ocispec.MediaTypeImageManifest {
+		return fmt.Errorf("%w: unexpected manifest descriptor media type %q", ErrManifest, desc.MediaType)
+	}
+	if desc.Size > maxDirManifestBytes {
+		return fmt.Errorf("%w: size %d exceeds %d bytes", ErrManifest, desc.Size, maxDirManifestBytes)
+	}
+	return nil
+}
+
+// validateDirManifest accepts the flat OCI structure PushDir writes and
+// removes the OCI placeholder for an empty directory.
+func validateDirManifest(m *ocispec.Manifest) error {
+	if m.MediaType != "" && m.MediaType != ocispec.MediaTypeImageManifest {
+		return fmt.Errorf("artifact: unexpected manifest media type %q", m.MediaType)
+	}
+	if m.Subject != nil {
+		return errors.New("artifact: directory manifest must not carry a subject")
+	}
+	if !isEmptyJSONDescriptor(m.Config) {
+		return fmt.Errorf("artifact: unexpected directory manifest config %q (%s)", m.Config.MediaType, m.Config.Digest)
+	}
+	if len(m.Layers) == 1 && isEmptyJSONDescriptor(m.Layers[0]) {
+		m.Layers = nil
+		return nil
+	}
+	seen := make(map[string]struct{}, len(m.Layers))
+	for _, l := range m.Layers {
+		if l.MediaType != mediaTypeFile {
+			return fmt.Errorf("artifact: unexpected layer media type %q", l.MediaType)
+		}
+		if len(l.URLs) != 0 {
+			return errors.New("artifact: directory layer must not carry URLs")
+		}
+		if len(l.Data) != 0 {
+			return errors.New("artifact: directory layer must not carry inline data")
+		}
+		if l.Platform != nil || l.ArtifactType != "" {
+			return errors.New("artifact: directory layer must not carry platform or artifact type")
+		}
+		title, ok := l.Annotations[ocispec.AnnotationTitle]
+		if !ok || len(l.Annotations) != 1 {
+			return fmt.Errorf("artifact: directory layer %s must carry only %s annotation", l.Digest, ocispec.AnnotationTitle)
+		}
+		if err := checkEntryName(title); err != nil {
+			return err
+		}
+		if _, dup := seen[title]; dup {
+			return fmt.Errorf("artifact: duplicate directory layer %q", title)
+		}
+		seen[title] = struct{}{}
+	}
+	return nil
+}
+
 // layerFiles names a manifest's layers by their titles.
 func layerFiles(layers []ocispec.Descriptor) []File {
+	if len(layers) == 0 {
+		return nil
+	}
 	files := make([]File, 0, len(layers))
 	for _, l := range layers {
 		files = append(files, File{Name: l.Annotations[ocispec.AnnotationTitle], Digest: l.Digest.String(), Size: l.Size})
@@ -131,8 +198,32 @@ func layerFiles(layers []ocispec.Descriptor) []File {
 	return files
 }
 
+func readDirManifest(ctx context.Context, repo *remote.Repository, desc ocispec.Descriptor) (ocispec.Manifest, error) {
+	var m ocispec.Manifest
+	if err := validateDirManifestDescriptor(desc); err != nil {
+		return m, err
+	}
+	rc, err := repo.Manifests().Fetch(ctx, desc)
+	if err != nil {
+		return m, refusal(err)
+	}
+	defer func() { _ = rc.Close() }()
+	mb, err := content.ReadAll(rc, desc)
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(mb, &m); err != nil {
+		return m, err
+	}
+	if err := validateDirManifest(&m); err != nil {
+		return m, fmt.Errorf("%w: %w", ErrManifest, err)
+	}
+	return m, nil
+}
+
 // Resolve fetches only the manifest at ref (repo:tag or repo@digest).
-// found is false when the registry has nothing there.
+// found is false when the registry has nothing there. A structurally
+// invalid manifest is found, with its digest, and returns ErrManifest.
 func Resolve(ctx context.Context, ref string) (Located, bool, error) {
 	if IsFileRef(ref) {
 		return fileResolve(ref)
@@ -148,18 +239,12 @@ func Resolve(ctx context.Context, ref string) (Located, bool, error) {
 		}
 		return Located{}, false, fmt.Errorf("artifact: resolve %s: %w", ref, refusal(err))
 	}
-	rc, err := repo.Manifests().Fetch(ctx, desc)
+	m, err := readDirManifest(ctx, repo, desc)
 	if err != nil {
-		return Located{}, false, fmt.Errorf("artifact: resolve %s: %w", ref, refusal(err))
-	}
-	defer func() { _ = rc.Close() }()
-	mb, err := content.ReadAll(rc, desc)
-	if err != nil {
-		return Located{}, false, err
-	}
-	var m ocispec.Manifest
-	if err := json.Unmarshal(mb, &m); err != nil {
-		return Located{}, false, err
+		if errors.Is(err, ErrManifest) {
+			return Located{Digest: desc.Digest.String()}, true, fmt.Errorf("artifact: resolve %s: %w", ref, err)
+		}
+		return Located{}, false, fmt.Errorf("artifact: resolve %s: %w", ref, err)
 	}
 	return Located{Digest: desc.Digest.String(), ArtifactType: m.ArtifactType, Annotations: m.Annotations, Files: layerFiles(m.Layers)}, true, nil
 }
@@ -178,19 +263,113 @@ func PullDir(ctx context.Context, ref, dst string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return "", err
-	}
-	fs, err := file.New(dst)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = fs.Close() }()
-	desc, err := oras.Copy(ctx, repo, target, fs, target, oras.DefaultCopyOptions)
+	desc, err := repo.Resolve(ctx, target)
 	if err != nil {
 		return "", fmt.Errorf("artifact: pull %s: %w", ref, refusal(err))
 	}
+	m, err := readDirManifest(ctx, repo, desc)
+	if err != nil {
+		return "", fmt.Errorf("artifact: pull %s: %w", ref, err)
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(dst)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("artifact: pull destination %s is not a directory", dst)
+	}
+	// The config is canonical and unnamed. Copy only the validated layers:
+	// re-resolving the digest could give ORAS a different media type and
+	// let it follow unsigned fields outside layers.
+	if err := pullDirLayers(ctx, repo, dst, m.Config, m.Layers); err != nil {
+		return "", fmt.Errorf("artifact: pull %s: %w", ref, refusal(err))
+	}
 	return desc.Digest.String(), nil
+}
+
+func pullDirLayers(ctx context.Context, repo *remote.Repository, dst string, config ocispec.Descriptor, layers []ocispec.Descriptor) error {
+	const concurrency = 3
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	jobs := layers
+	if len(config.Data) == 0 {
+		jobs = append([]ocispec.Descriptor{config}, layers...)
+	}
+	created := make([]bool, len(jobs))
+	var wg sync.WaitGroup
+	var next atomic.Int64
+	for range min(concurrency, len(jobs)) {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(jobs) {
+					return
+				}
+				d := jobs[i]
+				var err error
+				if d.MediaType == ocispec.MediaTypeEmptyJSON {
+					_, err = content.FetchAll(ctx, repo.Blobs(), d)
+				} else {
+					err = pullDirLayer(ctx, repo, dst, d)
+					created[i] = err == nil
+				}
+				if err != nil {
+					cancel(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	err := context.Cause(ctx)
+	if err == nil {
+		return nil
+	}
+	for i, ok := range created {
+		if !ok {
+			continue
+		}
+		name := jobs[i].Annotations[ocispec.AnnotationTitle]
+		if rerr := os.Remove(filepath.Join(dst, name)); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("artifact: remove %s after failed pull: %w", name, rerr))
+		}
+	}
+	return err
+}
+
+// pullDirLayer writes one validated layer without following a pre-existing
+// symlink or overwriting any file. The digest and size are checked as it
+// streams; a failed copy leaves no file of its own behind.
+func pullDirLayer(ctx context.Context, repo *remote.Repository, dst string, l ocispec.Descriptor) (err error) {
+	name := l.Annotations[ocispec.AnnotationTitle]
+	path := filepath.Join(dst, name)
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			if rerr := os.Remove(path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("artifact: remove partial %s: %w", name, rerr))
+			}
+		}
+	}()
+	rc, err := repo.Blobs().Fetch(ctx, l)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+	v := content.NewVerifyReader(rc, l)
+	if _, err := io.Copy(out, v); err != nil {
+		return err
+	}
+	return v.Verify()
 }
 
 // Delete removes the manifest at ref (a tag or digest). Registries must

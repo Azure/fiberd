@@ -1,10 +1,18 @@
 package artifact
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // ErrUntrusted means a directory artifact is unsigned, signed by a key
 // the home does not trust, or signed over content it no longer holds.
 var ErrUntrusted = errors.New("artifact: not signed by a trusted key")
+
+// ErrManifest means a registry returned a manifest whose structure cannot
+// be trusted. It is also ErrUntrusted, but distinguishes a present manifest
+// from an unreachable registry.
+var ErrManifest = fmt.Errorf("%w: invalid directory manifest", ErrUntrusted)
 
 // ErrSealed means a sealed file does not open with this home's key for
 // the domain and session asked for, or it was changed after sealing.
