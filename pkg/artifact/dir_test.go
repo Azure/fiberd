@@ -1,8 +1,8 @@
 package artifact_test
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -237,8 +237,9 @@ func TestDelete(t *testing.T) {
 // TestResolveRegistry covers Resolve against registries that fail or
 // serve something other than what they were asked for.
 func TestResolveRegistry(t *testing.T) {
+	const malformed = "not json"
 	notJSON := func(t *testing.T, reg string) {
-		req, err := http.NewRequest(http.MethodPut, reg+"/v2/r/manifests/t", bytes.NewReader([]byte("not json")))
+		req, err := http.NewRequest(http.MethodPut, reg+"/v2/r/manifests/t", strings.NewReader(malformed))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,12 +254,13 @@ func TestResolveRegistry(t *testing.T) {
 		}
 	}
 	cases := []struct {
-		name  string
-		mw    middleware
-		setup func(t *testing.T, reg string)
-		ref   string
-		found bool
-		ok    bool
+		name          string
+		mw            middleware
+		setup         func(t *testing.T, reg string)
+		ref           string
+		found         bool
+		ok            bool
+		refusedDigest string
 	}{
 		{name: "a pushed tag is found", ref: "r:t", found: true, ok: true},
 		{name: "a missing tag is not found", ref: "r:missing", ok: true},
@@ -266,7 +268,8 @@ func TestResolveRegistry(t *testing.T) {
 		{name: "a resolve that fails is an error", ref: "r:t", mw: answer(http.MethodHead, "manifest", "", http.StatusForbidden)},
 		{name: "a fetch that fails is an error", ref: "r:t", mw: answer(http.MethodGet, "manifest", "", http.StatusForbidden)},
 		{name: "a manifest that does not match its digest is an error", ref: "r:t", mw: corrupt},
-		{name: "a manifest that is not JSON is an error", ref: "r:t", setup: notJSON},
+		{name: "a present manifest that is not JSON is refused", ref: "r:t", setup: notJSON, found: true,
+			refusedDigest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(malformed)))},
 		{name: "a reference that does not parse", ref: "UPPER:t"},
 	}
 	for _, c := range cases {
@@ -282,7 +285,13 @@ func TestResolveRegistry(t *testing.T) {
 			if c.ok != (err == nil) || found != c.found {
 				t.Fatalf("Resolve = %+v, %v, %v; want ok %v, found %v", loc, found, err, c.ok, c.found)
 			}
-			if found && (loc.ArtifactType != artifact.ArtifactTypeDelta || len(loc.Files) != 1 || loc.Files[0].Name != "pages-1.img") {
+			if errors.Is(err, artifact.ErrManifest) != (c.refusedDigest != "") {
+				t.Fatalf("Resolve error = %v; want manifest refusal = %t", err, c.refusedDigest != "")
+			}
+			if c.refusedDigest != "" && loc.Digest != c.refusedDigest {
+				t.Fatalf("refused digest = %q, want %q", loc.Digest, c.refusedDigest)
+			}
+			if found && err == nil && (loc.ArtifactType != artifact.ArtifactTypeDelta || len(loc.Files) != 1 || loc.Files[0].Name != "pages-1.img") {
 				t.Fatalf("Resolve = %+v", loc)
 			}
 		})

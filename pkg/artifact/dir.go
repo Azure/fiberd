@@ -213,7 +213,7 @@ func readDirManifest(ctx context.Context, repo *remote.Repository, desc ocispec.
 		return m, err
 	}
 	if err := json.Unmarshal(mb, &m); err != nil {
-		return m, err
+		return m, fmt.Errorf("%w: %w", ErrManifest, err)
 	}
 	if err := validateDirManifest(&m); err != nil {
 		return m, fmt.Errorf("%w: %w", ErrManifest, err)

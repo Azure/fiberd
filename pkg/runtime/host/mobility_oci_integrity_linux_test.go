@@ -66,8 +66,8 @@ func TestHostClaimDeltaRejectsTamperedOCIConfig(t *testing.T) {
 			} else {
 				ocitest.Refused(t, err)
 				var miss *core.RemoteMiss
-				if !found || rd.Handle != digest || !errors.As(err, &miss) || !errors.Is(err, artifact.ErrUntrusted) {
-					t.Errorf("FindDelta = %+v, %v, %v; want a remote miss with digest %s", rd, found, err, digest)
+				if !found || rd != (core.RemoteDelta{}) || !errors.As(err, &miss) || !errors.Is(err, artifact.ErrUntrusted) {
+					t.Errorf("FindDelta = %+v, %v, %v; want a remote miss without a handle", rd, found, err)
 				}
 			}
 
@@ -122,7 +122,7 @@ func TestHostInvalidDeltaManifestDoesNotKeepOwnership(t *testing.T) {
 		remove bool
 	}{
 		{name: "retire a replaced tag without deleting it"},
-		{name: "discard the invalid tag by its known digest", remove: true},
+		{name: "refuse to discard the invalid tag even by its known digest", remove: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := ocitest.New(t)
@@ -153,7 +153,7 @@ func TestHostInvalidDeltaManifestDoesNotKeepOwnership(t *testing.T) {
 				t.Error("publisher still owns a delta whose tag points at a different invalid digest")
 			}
 			if tc.remove {
-				if got, removed, err := a.DeleteDelta(ctx, g, "S", digest); err != nil || !removed || got != tag+"@"+digest {
+				if got, removed, err := a.DeleteDelta(ctx, g, "S", digest); !errors.Is(err, artifact.ErrManifest) || removed || got != "" {
 					t.Fatalf("DeleteDelta = %s, %v, %v", got, removed, err)
 				}
 			} else {
@@ -163,9 +163,9 @@ func TestHostInvalidDeltaManifestDoesNotKeepOwnership(t *testing.T) {
 				if _, err := os.Stat(filepath.Join(delta, remoteFile)); !errors.Is(err, os.ErrNotExist) {
 					t.Errorf("publish record survived retirement: %v", err)
 				}
-				if _, found, err := artifact.Resolve(ctx, tag); !found || !errors.Is(err, artifact.ErrUntrusted) {
-					t.Errorf("retirement changed the invalid tag: found=%v, err=%v", found, err)
-				}
+			}
+			if loc, found, err := artifact.Resolve(ctx, tag); !found || loc.Digest != digest || !errors.Is(err, artifact.ErrManifest) {
+				t.Errorf("invalid tag changed: digest=%s, found=%v, err=%v", loc.Digest, found, err)
 			}
 		})
 	}

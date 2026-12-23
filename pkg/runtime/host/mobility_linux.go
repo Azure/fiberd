@@ -160,7 +160,7 @@ func (r *Runtime) FindDelta(ctx context.Context, g core.Grant, session string) (
 	loc, found, err := artifact.Resolve(ctx, ref)
 	if err != nil {
 		if found && errors.Is(err, artifact.ErrManifest) {
-			return core.RemoteDelta{Handle: loc.Digest}, true, &core.RemoteMiss{Err: fmt.Errorf("host: refusing %s/%s: %w", g.UID, session, err)}
+			return core.RemoteDelta{}, true, &core.RemoteMiss{Err: fmt.Errorf("host: refusing %s/%s: %w", g.UID, session, err)}
 		}
 		return core.RemoteDelta{}, false, err
 	}
@@ -223,7 +223,7 @@ func (r *Runtime) DeleteDelta(ctx context.Context, g core.Grant, session, handle
 	}
 	ref := repo + ":" + sessionTag(session)
 	loc, found, err := artifact.Resolve(ctx, ref)
-	if err != nil && (!found || !errors.Is(err, artifact.ErrManifest)) {
+	if err != nil {
 		return "", false, err
 	}
 	if !found || loc.Digest != handle {
