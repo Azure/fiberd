@@ -158,8 +158,14 @@ func (r *Runtime) FindDelta(ctx context.Context, g core.Grant, session string) (
 	}
 	ref := repo + ":" + sessionTag(session)
 	loc, found, err := artifact.Resolve(ctx, ref)
-	if err != nil || !found {
+	if err != nil {
+		if found && errors.Is(err, artifact.ErrManifest) {
+			return core.RemoteDelta{}, true, &core.RemoteMiss{Err: fmt.Errorf("host: refusing %s/%s: %w", g.UID, session, err)}
+		}
 		return core.RemoteDelta{}, false, err
+	}
+	if !found {
+		return core.RemoteDelta{}, false, nil
 	}
 	if loc.ArtifactType != artifact.ArtifactTypeDelta {
 		return core.RemoteDelta{}, false, fmt.Errorf("host: %s is %q, not a delta", ref, loc.ArtifactType)
@@ -283,7 +289,7 @@ func (r *Runtime) ClaimDelta(ctx context.Context, g core.Grant, session string, 
 	// delete must be ours. Two homes that both passed the check race on
 	// the delete, and the registry hands the tag to exactly one.
 	loc, found, err := artifact.Resolve(ctx, ref)
-	if err != nil {
+	if err != nil && (!found || !errors.Is(err, artifact.ErrManifest)) {
 		_ = os.RemoveAll(dst)
 		return "", err
 	}
@@ -527,7 +533,7 @@ func (r *Runtime) Owned(ctx context.Context, deltaRef string) bool {
 		return true
 	}
 	loc, found, err := artifact.Resolve(ctx, rec.Ref)
-	if err != nil {
+	if err != nil && (!found || !errors.Is(err, artifact.ErrManifest)) {
 		return true // cannot tell; keep serving what we have
 	}
 	return found && loc.Digest == rec.Digest
@@ -548,7 +554,7 @@ func (r *Runtime) RetireDelta(ctx context.Context, deltaRef string) error {
 		return err
 	}
 	loc, found, err := artifact.Resolve(ctx, rec.Ref)
-	if err != nil {
+	if err != nil && (!found || !errors.Is(err, artifact.ErrManifest)) {
 		return err
 	}
 	if found && loc.Digest == rec.Digest {
