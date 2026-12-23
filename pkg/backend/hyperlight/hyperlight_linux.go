@@ -151,8 +151,11 @@ type Backend struct {
 	why     error // why tier is unspecified, nil when it is not
 	facts   facts // from `helper --version` at open, and every READY must agree
 	// restores is set when `helper --version` advertises the template-dir
-	// line, and only then is the helper given --template-dir.
+	// line, and only then is the helper given --template-dir. handoff is
+	// set when `--version` advertises handoff, and only then is a handoff
+	// grant accepted or a channel passed on CLONE/RESUME.
 	restores bool
+	handoff  bool
 
 	// instances numbers the helpers Warm starts (helper.instance).
 	instances atomic.Uint64
@@ -164,12 +167,14 @@ type Backend struct {
 }
 
 type helper struct {
-	id   string
-	proc process
-	ctl  *net.UnixConn
-	pmu  sync.Mutex
-	pend map[string]chan reply // fence -> reply
-	gone chan struct{}
+	id    string
+	proc  process
+	ctl   *net.UnixConn
+	winit sync.Once
+	wsem  chan struct{}
+	pmu   sync.Mutex
+	pend  map[string]chan reply // fence -> reply
+	gone  chan struct{}
 	// instance tells this helper from another warm of the grant, which
 	// shares id, on its Exit.
 	instance uint64
@@ -191,12 +196,24 @@ type reply struct {
 }
 
 type fiber struct {
-	id     string
-	warmID string
-	w      uint64
+	id         string
+	warmID     string
+	w          uint64
+	born       bool
+	aborted    bool
+	termOnce   sync.Once
+	terminated chan struct{}
 	// h is the helper holding the fiber. Two warms of one grant share
 	// warmID, so a helper's end orphans only the fibers it held.
 	h *helper
+}
+
+func (f *fiber) terminate() {
+	if f.terminated != nil {
+		f.termOnce.Do(func() {
+			close(f.terminated)
+		})
+	}
 }
 
 // New opens the backend. The tier is FIBER_SNAPSHOT when the helper
@@ -211,7 +228,7 @@ func newBackend(o Options, start starter) *Backend {
 		start = execStarter{o.Helper}
 	}
 	b := &Backend{opt: o, starter: start, warms: map[string]*helper{}, fibers: map[string]*fiber{}, exits: make(chan backend.Exit, 1024)}
-	f, restores, err := probeFacts(start)
+	f, restores, handoff, err := probeFacts(start)
 	if err != nil {
 		b.why = fmt.Errorf("helper %s unusable: %w", o.Helper, err)
 		return b
@@ -222,7 +239,7 @@ func newBackend(o Options, start starter) *Backend {
 			return b
 		}
 	}
-	b.facts, b.restores = f, restores
+	b.facts, b.restores, b.handoff = f, restores, handoff
 	b.tier = core.TierSnapshot
 	return b
 }
@@ -233,33 +250,54 @@ func (b *Backend) ProbeErr() error { return b.why }
 
 // probeFacts runs `helper --version` for the facts a snapshot through
 // this helper depends on, and whether it advertises that it restores a
-// template's snapshot (restoresLine). They are known before any grant is
-// warmed, because the host records them at open.
-func probeFacts(start starter) (facts, bool, error) {
+// template's snapshot (restoresLine) or serves handed-off connections
+// (handoffLine). They are known before any grant is warmed, because the
+// host records them at open.
+func probeFacts(start starter) (facts, bool, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
 	defer cancel()
 	out, err := start.Version(ctx)
 	if err != nil {
-		return facts{}, false, fmt.Errorf("--version: %w", err)
+		return facts{}, false, false, fmt.Errorf("--version: %w", err)
 	}
 	first, rest, _ := strings.Cut(out, "\n")
 	f, err := parseFacts(strings.Fields(first))
 	if err != nil {
-		return facts{}, false, err
+		return facts{}, false, false, err
 	}
-	restores := false
+	restores, handoff := false, false
 	for _, l := range strings.Split(rest, "\n") {
-		restores = restores || strings.TrimSpace(l) == restoresLine
+		switch strings.TrimSpace(l) {
+		case restoresLine:
+			restores = true
+		case handoffLine:
+			handoff = true
+		}
 	}
-	return f, restores, nil
+	return f, restores, handoff, nil
 }
 
-// restoresLine is the line after the facts on `helper --version` of a
-// helper that restores a template's snapshot given as --template-dir.
-const restoresLine = "template-dir"
+// restoresLine and handoffLine are capability lines after the facts on
+// `helper --version`: restoresLine advertises --template-dir snapshot
+// restore, and handoffLine advertises host-terminated TLS handoff over a
+// passed SOCK_SEQPACKET channel.
+const (
+	restoresLine = "template-dir"
+	handoffLine  = "handoff"
+)
 
 func (b *Backend) Name() string    { return "hyperlight" }
 func (b *Backend) Tier() core.Tier { return b.tier }
+
+// Handoff implements backend.Handoffer when the helper is usable and its
+// --version advertised handoffLine.
+func (b *Backend) Handoff() bool {
+	return b.tier >= core.TierSnapshot && b.handoff
+}
+
+// NeedsWarmForResume implements backend.WarmResumer: Hyperlight restores
+// parked sandboxes through the grant's warm helper process.
+func (b *Backend) NeedsWarmForResume() bool { return true }
 
 // IsolatesTenants is true because a fiber is a micro-VM guest behind the
 // hypervisor.
@@ -318,7 +356,7 @@ func (b *Backend) FiberW(fiberID string) (uint64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	f, ok := b.fibers[fiberID]
-	if !ok {
+	if !ok || f.aborted {
 		return 0, false
 	}
 	return f.w, true
@@ -520,7 +558,7 @@ func (b *Backend) probeClone(ctx context.Context, h *helper, workDir string) tim
 	pctx, cancel := context.WithTimeout(ctx, deadlineCap)
 	defer cancel()
 	t0 := time.Now()
-	_, err = h.ctl.Write(append(line, '\n'))
+	err = h.send(append(line, '\n'), nil)
 	clear(line)
 	if err != nil {
 		// A control socket that takes no line belongs to a helper that is
@@ -563,7 +601,7 @@ func (b *Backend) probeClone(ctx context.Context, h *helper, workDir string) tim
 	// ERROR, from a helper keeping the CLONE's own deadline, means no
 	// sandbox to wait on.
 	late := answer
-	_, _ = h.ctl.Write([]byte("KILL " + fence + "\n"))
+	_ = h.send([]byte("KILL "+fence+"\n"), nil)
 	// The wait holds even for a caller that gave up: the host reads the
 	// warm instance's footprint as Warm returns, and a probe sandbox
 	// still alive would be counted in it for the instance's whole life.
@@ -616,6 +654,11 @@ func (b *Backend) read(h *helper, rd *bufio.Reader) {
 		}
 		switch f[0] {
 		case "CLONED":
+			b.mu.Lock()
+			if fb := b.fibers[f[1]]; fb != nil {
+				fb.born = true
+			}
+			b.mu.Unlock()
 			h.reply(f[1], reply{})
 		case "PARKED":
 			// The bytes are what the park costs to move. A line without
@@ -627,12 +670,18 @@ func (b *Backend) read(h *helper, rd *bufio.Reader) {
 			}
 			h.reply(f[1], reply{bytes: n})
 		case "ERROR":
+			b.mu.Lock()
+			if fb := b.fibers[f[1]]; fb != nil && (!fb.born || fb.aborted) {
+				delete(b.fibers, f[1])
+				fb.terminate()
+			}
+			b.mu.Unlock()
 			h.reply(f[1], reply{err: fmt.Errorf("%w: %s", ErrHelper, strings.Join(f[2:], " "))})
 		case "W":
 			if len(f) >= 3 {
 				n, _ := strconv.ParseUint(f[2], 10, 64)
 				b.mu.Lock()
-				if fb := b.fibers[f[1]]; fb != nil {
+				if fb := b.fibers[f[1]]; fb != nil && !fb.aborted {
 					fb.w = n
 				}
 				b.mu.Unlock()
@@ -644,12 +693,17 @@ func (b *Backend) read(h *helper, rd *bufio.Reader) {
 			}
 			b.mu.Lock()
 			fb := b.fibers[f[1]]
+			var reportExit bool
 			if fb != nil {
 				delete(b.fibers, f[1])
+				fb.terminate()
+				reportExit = !fb.aborted
 			}
 			b.mu.Unlock()
 			if fb != nil {
-				b.exits <- backend.Exit{FiberID: f[1], Status: status}
+				if reportExit {
+					b.exits <- backend.Exit{FiberID: f[1], Status: status}
+				}
 			} else {
 				h.probeExited(f[1])
 			}
@@ -686,7 +740,10 @@ func (b *Backend) helperGone(h *helper) {
 	var orphans []string
 	for id, f := range b.fibers {
 		if f.h == h {
-			orphans = append(orphans, id)
+			f.terminate()
+			if !f.aborted {
+				orphans = append(orphans, id)
+			}
 			delete(b.fibers, id)
 		}
 	}
@@ -705,34 +762,166 @@ func (b *Backend) helperGone(h *helper) {
 	}
 }
 
+const sendTimeout = 5 * time.Second
+
+func (h *helper) send(line, oob []byte) error {
+	_, err := h.sendCtx(context.Background(), line, oob)
+	return err
+}
+
+func (h *helper) writeSem() chan struct{} {
+	h.winit.Do(func() {
+		if h.wsem == nil {
+			h.wsem = make(chan struct{}, 1)
+			h.wsem <- struct{}{}
+		}
+	})
+	return h.wsem
+}
+
+func (h *helper) sendCtx(ctx context.Context, line, oob []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	wsem := h.writeSem()
+	select {
+	case <-wsem:
+		defer func() { wsem <- struct{}{} }()
+	default:
+		select {
+		case <-wsem:
+			defer func() { wsem <- struct{}{} }()
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-h.gone:
+			return false, fmt.Errorf("%w: helper exited", ErrHelper)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	dl := time.Now().Add(sendTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
+	}
+	_ = h.ctl.SetWriteDeadline(dl)
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		_ = h.ctl.SetWriteDeadline(time.Unix(1, 0))
+	})
+	defer func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+		_ = h.ctl.SetWriteDeadline(time.Time{})
+	}()
+	rest := line
+	wroteAny := false
+	if len(oob) > 0 {
+		n, oobn, err := h.ctl.WriteMsgUnix(rest, oob, nil)
+		if n > 0 || oobn > 0 {
+			wroteAny = true
+		}
+		if err != nil {
+			if wroteAny {
+				_ = h.ctl.Close()
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return wroteAny, ctxErr
+			}
+			return wroteAny, err
+		}
+		rest = rest[n:]
+	}
+	for len(rest) > 0 {
+		n, err := h.ctl.Write(rest)
+		if n > 0 {
+			wroteAny = true
+		}
+		if err != nil {
+			if wroteAny {
+				_ = h.ctl.Close()
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return wroteAny, ctxErr
+			}
+			return wroteAny, err
+		}
+		rest = rest[n:]
+	}
+	return true, nil
+}
+
 // ask sends one line, which it zeroes once written since a CLONE or a
 // RESUME carries the fiber's seed, and waits for the helper's reply on
-// that fence. Replies carry only the fence, so one command per fence
-// may be in flight: a second would take the first's place in pend and
-// leave it waiting for a reply that has already been delivered.
+// that fence. When oob carries a passed descriptor, closeAfterSend is
+// closed once send returns. Replies carry only the fence, so one command
+// per fence may be in flight: a second would take the first's place in
+// pend and leave it waiting for a reply that has already been delivered.
 func (b *Backend) ask(ctx context.Context, h *helper, fence string, line []byte) (reply, error) {
+	r, _, _, err := b.askWithFile(ctx, context.Background(), h, fence, line, nil, nil)
+	return r, err
+}
+
+func (b *Backend) askWithFile(ctx, sendCtx context.Context, h *helper, fence string, line, oob []byte, closeAfterSend *os.File) (reply, bool, bool, error) {
+	if err := sendCtx.Err(); err != nil {
+		if closeAfterSend != nil {
+			_ = closeAfterSend.Close()
+		}
+		clear(line)
+		return reply{}, false, false, err
+	}
 	ch := make(chan reply, 1)
 	h.pmu.Lock()
 	if _, busy := h.pend[fence]; busy {
 		h.pmu.Unlock()
-		return reply{}, fmt.Errorf("hyperlight: another command for %s is still in flight", fence)
+		if closeAfterSend != nil {
+			_ = closeAfterSend.Close()
+		}
+		clear(line)
+		return reply{}, false, false, fmt.Errorf("hyperlight: another command for %s is still in flight", fence)
 	}
 	h.pend[fence] = ch
 	h.pmu.Unlock()
-	_, err := h.ctl.Write(append(line, '\n'))
+	sent, err := h.sendCtx(sendCtx, append(line, '\n'), oob)
 	clear(line)
+	if closeAfterSend != nil {
+		_ = closeAfterSend.Close()
+	}
 	if err != nil {
 		h.reply(fence, reply{})
-		return reply{}, fmt.Errorf("hyperlight: send: %w", err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return reply{}, sent, false, err
+		}
+		return reply{}, sent, false, fmt.Errorf("hyperlight: send: %w", err)
 	}
 	select {
 	case r := <-ch:
-		return r, r.err
+		if r.err != nil {
+			return r, true, true, r.err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return reply{}, true, false, ctxErr
+		}
+		return r, true, true, nil
 	case <-ctx.Done():
-		h.reply(fence, reply{})
-		return reply{}, ctx.Err()
+		h.pmu.Lock()
+		_, stillPending := h.pend[fence]
+		delete(h.pend, fence)
+		h.pmu.Unlock()
+		if !stillPending {
+			select {
+			case r := <-ch:
+				if r.err != nil {
+					return r, true, true, r.err
+				}
+			default:
+			}
+		}
+		return reply{}, true, false, ctx.Err()
 	case <-h.gone:
-		return reply{}, fmt.Errorf("%w: helper exited", ErrHelper)
+		return reply{}, true, false, fmt.Errorf("%w: helper exited", ErrHelper)
 	}
 }
 
@@ -740,7 +929,7 @@ func (b *Backend) helperOf(fiberID string) (*helper, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	f, ok := b.fibers[fiberID]
-	if !ok {
+	if !ok || f.aborted {
 		return nil, fmt.Errorf("hyperlight: unknown fiber %q", fiberID)
 	}
 	// The helper that holds it, not whichever warm of the grant is newest.
@@ -765,8 +954,21 @@ func (b *Backend) Unwarm(id string) {
 }
 
 // Clone asks the helper for a fiber from the warm snapshot, told its
-// generation and a fresh seed before it serves.
+// generation and a fresh seed before it serves. On a handoff fiber, a
+// SOCK_SEQPACKET channel carrying the grant's TLS identity and caller
+// certificate is passed alongside the CLONE line.
 func (b *Backend) Clone(ctx context.Context, warmID string, sp backend.FiberSpec) (backend.Fiber, error) {
+	if sp.Identity != nil || sp.Endpoint == "handoff" {
+		if !b.Handoff() {
+			return backend.Fiber{}, fmt.Errorf("hyperlight: helper %s does not advertise %s on --version", b.opt.Helper, handoffLine)
+		}
+		if sp.Identity == nil {
+			return backend.Fiber{}, fmt.Errorf("hyperlight: handoff clone of %s has no identity", sp.Fence)
+		}
+		if sp.Endpoint != "handoff" {
+			return backend.Fiber{}, fmt.Errorf("hyperlight: handoff clone of %s has endpoint %q, want \"handoff\"", sp.Fence, sp.Endpoint)
+		}
+	}
 	b.mu.Lock()
 	h, ok := b.warms[warmID]
 	b.mu.Unlock()
@@ -777,7 +979,33 @@ func (b *Backend) Clone(ctx context.Context, warmID string, sp backend.FiberSpec
 	if err != nil {
 		return backend.Fiber{}, err
 	}
-	return b.start(ctx, h, sp.Fence, line, sp.Deadline)
+	var hostEnd, fiberEnd *os.File
+	var oob []byte
+	if sp.Identity != nil {
+		hostEnd, fiberEnd, err = backend.Channel(nil, backend.Incarnation{
+			Generation: sp.Generation,
+			Kind:       "clone",
+			Fence:      sp.Fence,
+			Endpoint:   sp.Endpoint,
+			Payload:    sp.Payload,
+			Session:    sp.Session,
+			Identity:   sp.Identity,
+		})
+		if err != nil {
+			clear(line)
+			return backend.Fiber{}, err
+		}
+		oob = syscall.UnixRights(int(fiberEnd.Fd()))
+	}
+	fb, err := b.start(ctx, h, sp.Fence, line, oob, fiberEnd, sp.Deadline)
+	if err != nil {
+		if hostEnd != nil {
+			_ = hostEnd.Close()
+		}
+		return backend.Fiber{}, err
+	}
+	fb.Channel = hostEnd
+	return fb, nil
 }
 
 // incarnationLine ends a CLONE or RESUME with what the guest learns
@@ -804,24 +1032,65 @@ func incarnationLine(head, fence string, generation int) ([]byte, error) {
 	return line, nil
 }
 
-func (b *Backend) start(ctx context.Context, h *helper, fence string, line []byte, deadline time.Duration) (backend.Fiber, error) {
+func (h *helper) reapAborted(fence string, terminated <-chan struct{}) {
+	killLine := []byte("KILL " + fence + "\n")
+	backoff := 100 * time.Millisecond
+	for {
+		select {
+		case <-terminated:
+			return
+		case <-h.gone:
+			return
+		default:
+		}
+		_ = h.send(killLine, nil)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-terminated:
+			timer.Stop()
+			return
+		case <-h.gone:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if backoff < time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (b *Backend) start(ctx context.Context, h *helper, fence string, line, oob []byte, closeAfterSend *os.File, deadline time.Duration) (backend.Fiber, error) {
 	if deadline > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, deadline)
 		defer cancel()
 	}
-	f := &fiber{id: fence, warmID: h.id, h: h}
+	term := make(chan struct{})
+	f := &fiber{id: fence, warmID: h.id, h: h, terminated: term}
 	b.mu.Lock()
 	b.fibers[fence] = f // before the reply: a W or EXITED that races it is kept
 	b.mu.Unlock()
-	if _, err := b.ask(ctx, h, fence, line); err != nil {
+	if r, sent, gotReply, err := b.askWithFile(ctx, ctx, h, fence, line, oob, closeAfterSend); err != nil {
+		helperRefused := gotReply && r.err != nil
+		var needReap bool
 		b.mu.Lock()
 		if b.fibers[fence] == f {
-			delete(b.fibers, fence)
+			if sent && !helperRefused {
+				f.aborted = true
+				needReap = true
+			} else {
+				delete(b.fibers, fence)
+			}
 		}
 		b.mu.Unlock()
-		// The helper may still bring it up late; make sure it is gone.
-		_, _ = h.ctl.Write([]byte("KILL " + fence + "\n"))
+		if needReap {
+			go h.reapAborted(fence, term)
+		} else if sent && helperRefused {
+			go func() {
+				_ = h.send([]byte("KILL "+fence+"\n"), nil)
+			}()
+		}
 		return backend.Fiber{}, err
 	}
 	return backend.Fiber{ID: fence, PID: 0}, nil
@@ -870,7 +1139,21 @@ var parkTimeout = 15 * time.Second
 
 // Resume asks the helper for a fiber from a park directory, told the
 // parked generation plus one and a fresh seed before it serves again.
+// On a handoff fiber, a fresh SOCK_SEQPACKET channel carrying the
+// grant's TLS identity and caller certificate is passed alongside the
+// RESUME line.
 func (b *Backend) Resume(ctx context.Context, sp backend.ResumeSpec) (backend.Fiber, error) {
+	if sp.Handoff || sp.Identity != nil || sp.Endpoint == "handoff" {
+		if !b.Handoff() {
+			return backend.Fiber{}, fmt.Errorf("hyperlight: helper %s does not advertise %s on --version", b.opt.Helper, handoffLine)
+		}
+		if !sp.Handoff || sp.Identity == nil {
+			return backend.Fiber{}, fmt.Errorf("hyperlight: handoff resume of %s has no identity", sp.Fence)
+		}
+		if sp.Endpoint != "handoff" {
+			return backend.Fiber{}, fmt.Errorf("hyperlight: handoff resume of %s has endpoint %q, want \"handoff\"", sp.Fence, sp.Endpoint)
+		}
+	}
 	b.mu.Lock()
 	h, ok := b.warms[sp.WarmID]
 	b.mu.Unlock()
@@ -881,7 +1164,32 @@ func (b *Backend) Resume(ctx context.Context, sp backend.ResumeSpec) (backend.Fi
 	if err != nil {
 		return backend.Fiber{}, err
 	}
-	return b.start(ctx, h, sp.Fence, line, sp.Deadline)
+	var hostEnd, fiberEnd *os.File
+	var oob []byte
+	if sp.Handoff {
+		hostEnd, fiberEnd, err = backend.Channel(nil, backend.Incarnation{
+			Generation: sp.Generation,
+			Kind:       "resume",
+			Fence:      sp.Fence,
+			Endpoint:   sp.Endpoint,
+			Session:    sp.Session,
+			Identity:   sp.Identity,
+		})
+		if err != nil {
+			clear(line)
+			return backend.Fiber{}, err
+		}
+		oob = syscall.UnixRights(int(fiberEnd.Fd()))
+	}
+	fb, err := b.start(ctx, h, sp.Fence, line, oob, fiberEnd, sp.Deadline)
+	if err != nil {
+		if hostEnd != nil {
+			_ = hostEnd.Close()
+		}
+		return backend.Fiber{}, err
+	}
+	fb.Channel = hostEnd
+	return fb, nil
 }
 
 func (b *Backend) Kill(fiberID string) error {
@@ -889,8 +1197,7 @@ func (b *Backend) Kill(fiberID string) error {
 	if err != nil {
 		return nil
 	}
-	_, err = h.ctl.Write([]byte("KILL " + fiberID + "\n"))
-	return err
+	return h.send([]byte("KILL "+fiberID+"\n"), nil)
 }
 
 func (b *Backend) Exits() <-chan backend.Exit { return b.exits }
@@ -940,4 +1247,6 @@ var (
 	_ backend.WReporter        = (*Backend)(nil)
 	_ backend.Overheader       = (*Backend)(nil)
 	_ backend.SnapshotRestorer = (*Backend)(nil)
+	_ backend.Handoffer        = (*Backend)(nil)
+	_ backend.WarmResumer      = (*Backend)(nil)
 )

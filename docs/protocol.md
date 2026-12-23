@@ -182,7 +182,7 @@ The endpoint is a transport address, not a separate identity. Address allocation
 For a `HANDOFF` fiber, `endpoint` is the home's handoff listener, the same `tcp://` address for every such fiber. The caller dials it with TLS 1.3 and does three things.
 
 - It sends `<routing_key>.fiberd` as the TLS server name.
-- It presents the client certificate that the fiber's Clone arrived under. A fiber born before a renewal accepts only the old certificate, a resumed or moved fiber included.
+- It presents the client certificate that the fiber's Clone arrived under. On `proc` and `runc`, a fiber born before a certificate renewal accepts only its birth certificate even after resume or move; on `hyperlight`, a resumed fiber pins the certificate presented on the resuming Clone.
 - It accepts the server only if it presents `server_cert`, or, for a caller that pins keys, only if the base64url SHA-256 of its public key (SubjectPublicKeyInfo) equals `server_key_sha256`. The two name the same certificate.
 
 The home closes the connection without a reply if the server name is unknown, the fiber has ended, or no ClientHello arrives within 1 second. The fiber refuses any client certificate other than the one its Clone arrived under. In Go, `client.Fiber.DialHandoff` does all of this and pins the key during the handshake. In Python, `fiberd.client.Fiber.dial_handoff` trusts `server_cert` alone during the handshake and checks the key pin after it, before any byte is sent. A resumed session keeps its server key, on this home and on any home that shares the handoff key, but it gets a new routing key. Use the one from the latest Clone. fiberd's side is in [handoff.md](design/handoff.md).

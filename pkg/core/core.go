@@ -458,7 +458,13 @@ func (a *Core) Clone(ctx context.Context, req CloneRequest) (CloneResponse, Stat
 	if died {
 		a.OnExit(ctx, ex)
 	}
-	return a.routed(CloneResponse{FiberID: h.ID, Endpoint: h.Endpoint, Fence: fence, Kind: act}), OK, nil
+	resp := CloneResponse{FiberID: h.ID, Endpoint: h.Endpoint, Fence: fence, Kind: act}
+	if h.RoutingKey != "" {
+		resp.RoutingKey, resp.ServerKeySHA256, resp.ServerCert = h.RoutingKey, h.ServerKeySHA256, []byte(h.ServerCertDER)
+	} else {
+		resp = a.routed(resp)
+	}
+	return resp, OK, nil
 }
 
 // deadlines are what a Clone of the grant without its own deadline gets,

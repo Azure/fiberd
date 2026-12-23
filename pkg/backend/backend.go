@@ -236,6 +236,12 @@ type ResumeSpec struct {
 	// Fence, Generation and Session, on its channel, and waits for the
 	// fiber's ack, which says it has taken the record and serves again.
 	Handoff bool
+	// Identity is the grant's TLS identity and resuming caller certificate
+	// on a Handoff resume when the caller presented one. Backends whose
+	// checkpoint holds the identity in guest memory (proc, runc) ignore
+	// it; backends whose helper terminates TLS outside the guest snapshot
+	// (hyperlight) take it on the fresh channel.
+	Identity *Identity
 	// Workspace is the resumed fiber's workspace root on the host,
 	// filled from the park's capture, which the backend mounts at
 	// WorkspaceMount where the parked fiber had its own. "" when the
@@ -264,6 +270,13 @@ type EndpointSchemer interface {
 // handoff grant on any other backend.
 type Handoffer interface {
 	Handoff() bool
+}
+
+// WarmResumer is implemented by backends whose Resume requires a running
+// warm helper for the grant (such as hyperlight). The host prepares the
+// grant's template before Resume when none is warm yet.
+type WarmResumer interface {
+	NeedsWarmForResume() bool
 }
 
 // Exit reports the end of a fiber (FiberID set), of a pooled sandbox

@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -403,5 +404,76 @@ func TestDialHandoff(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+type handoffStubRuntime struct {
+	*stub.Runtime
+	key  string
+	pin  string
+	cert []byte
+}
+
+func (r handoffStubRuntime) HandsOff() bool { return true }
+func (r handoffStubRuntime) HandoffRoute(string) (string, string, []byte, bool) {
+	return r.key, r.pin, r.cert, true
+}
+
+func TestClonePopulatesHandoffServerCert(t *testing.T) {
+	id, err := handoff.Derive(bytes.Repeat([]byte{5}, 32), "g-handoff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller, thumbprint := selfSigned(t)
+	ca := tlsconftest.NewCA(t, "ca")
+	ag := &core.Core{
+		NodeID: "node-a", Ledger: core.NewLedger(1), RateLimit: core.NewRateLimit(1000, 256<<20),
+		Runtime: handoffStubRuntime{Runtime: stub.New(), key: "abcdefghijklmnopqrstuvwx23", pin: id.KeySHA256, cert: id.Cert},
+		Verify:  boundVerifier{thumbprint: thumbprint},
+		Health:  core.NewSourceHealth(10*time.Second, time.Now()), StatusInterval: 20 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go ag.Run(ctx)
+	gs := rpc.NewGRPCServer(&rpc.Server{Core: ag, Issuer: "https://issuer.test"},
+		grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{ca.Server(t).TLS()},
+			ClientAuth:   tls.RequireAnyClientCert,
+		})))
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	c, err := client.DialTLS(ctx, lis.Addr().String(), &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		RootCAs:      ca.Pool(),
+		ServerName:   "localhost",
+		Certificates: []tls.Certificate{caller},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	g := jsonGrant(t, core.Grant{
+		UID: "g-handoff", Audience: "node-a", Tenant: "acme", FiberMax: 2,
+		Policy: core.Policy{Isolation: core.Trusted, EndpointMode: core.EndpointHandoff},
+	})
+	f, err := c.Clone(ctx, g, "", time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.RoutingKey != "abcdefghijklmnopqrstuvwx23" || f.ServerKeySHA256 != id.KeySHA256 || f.ServerCertPEM != string(id.CertPEM) {
+		t.Fatalf("handoff Fiber = (%q, %q, %q), want (%q, %q, %q)",
+			f.RoutingKey, f.ServerKeySHA256, f.ServerCertPEM, "abcdefghijklmnopqrstuvwx23", id.KeySHA256, string(id.CertPEM))
+	}
+	// Fiber must remain comparable with ==.
+	same := f
+	if f != same {
+		t.Fatal("client.Fiber is not comparable")
 	}
 }

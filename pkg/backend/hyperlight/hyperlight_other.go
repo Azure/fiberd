@@ -41,4 +41,5 @@ func (unsupported) Resume(context.Context, backend.ResumeSpec) (backend.Fiber, e
 }
 func (unsupported) Kill(string) error          { return backend.ErrUnsupported }
 func (unsupported) Exits() <-chan backend.Exit { return nil }
+func (unsupported) Handoff() bool              { return false }
 func (unsupported) Close()                     {}

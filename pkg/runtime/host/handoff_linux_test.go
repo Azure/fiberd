@@ -328,3 +328,238 @@ func connPeer(t *testing.T, conn *os.File) *os.File {
 	}
 	return p
 }
+
+func TestResumeEndpointModeMismatchRefused(t *testing.T) {
+	be := newSandboxBackend(core.TierCheckpoint)
+	r := newTestRuntime(t, be, func(c *Config) { c.Handoff, c.HandoffKey = handoffRouter(), handoffKey })
+	ctx := context.Background()
+
+	directG := core.Grant{
+		UID: "gd", Tenant: "acme", TemplateDigest: "sha256:tmpl",
+		WBudgetBytes: 64 << 20, Policy: core.Policy{EndpointMode: core.EndpointDirect},
+	}
+	handoffG := core.Grant{
+		UID: "gh", Tenant: "acme", TemplateDigest: "sha256:tmpl",
+		WBudgetBytes: 64 << 20, Policy: core.Policy{EndpointMode: core.EndpointHandoff}, CallerThumbprint: "jkt",
+	}
+	for _, g := range []core.Grant{directG, handoffG} {
+		if err := r.PrepareTemplate(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Park a DIRECT fiber, then attempt to resume it under a HANDOFF grant.
+	d, err := r.Clone(ctx, core.CloneSpec{Grant: directG, Fence: core.Fence{GrantUID: "gd", Epoch: 1, Seq: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directRef, err := r.Park(ctx, d.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, err := r.Clone(ctx, core.CloneSpec{
+		Grant: handoffG, Fence: core.Fence{GrantUID: "gh", Epoch: 1, Seq: 1},
+		Source: core.SourceDelta, Ref: directRef, CallerCert: callerDER,
+	}); err == nil {
+		t.Fatalf("HANDOFF grant resumed DIRECT snapshot as %+v, want refusal", h)
+	}
+
+	// 2. Park a HANDOFF fiber, then attempt to resume it under a DIRECT grant.
+	hf, err := r.Clone(ctx, core.CloneSpec{
+		Grant: handoffG, Fence: core.Fence{GrantUID: "gh", Epoch: 1, Seq: 2}, CallerCert: callerDER,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffRef, err := r.Park(ctx, hf.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, err := r.Clone(ctx, core.CloneSpec{
+		Grant: directG, Fence: core.Fence{GrantUID: "gd", Epoch: 1, Seq: 3},
+		Source: core.SourceDelta, Ref: handoffRef,
+	}); err == nil {
+		t.Fatalf("DIRECT grant resumed HANDOFF snapshot as %+v, want refusal", h)
+	}
+}
+
+func waitForExitReaped(t *testing.T, r *Runtime, fiberID string) {
+	t.Helper()
+	got := waitExit(t, r)
+	if got.FiberID != fiberID {
+		t.Fatalf("waitExit = %+v, want FiberID %q", got, fiberID)
+	}
+}
+
+func assertChannelPeerClosed(t *testing.T, fd int) {
+	t.Helper()
+	defer func() { _ = syscall.Close(fd) }()
+	var buf [8]byte
+	n, _, _, _, err := syscall.Recvmsg(fd, buf[:], nil, syscall.MSG_DONTWAIT)
+	if err != nil || n != 0 {
+		t.Fatalf("fiber channel end recvmsg = (n=%d, err=%v), want clean EOF (0, nil) after host Channel.Close", n, err)
+	}
+}
+
+func TestEarlyExitRacesCloneAndResume(t *testing.T) {
+	g := core.Grant{
+		UID: "gh", Tenant: "acme", TemplateDigest: "sha256:tmpl",
+		WBudgetBytes: 64 << 20, Policy: core.Policy{EndpointMode: core.EndpointHandoff}, CallerThumbprint: "jkt",
+	}
+	for _, stage := range []string{"before_channel", "after_route"} {
+		for _, op := range []string{"start", "resume"} {
+			t.Run(op+"_"+stage, func(t *testing.T) {
+				be := newSandboxBackend(core.TierCheckpoint)
+				r := newTestRuntime(t, be, func(c *Config) { c.Handoff, c.HandoffKey = handoffRouter(), handoffKey })
+				ctx := context.Background()
+				if err := r.PrepareTemplate(ctx, g); err != nil {
+					t.Fatal(err)
+				}
+
+				var ref string
+				seq := uint64(1)
+				if op == "resume" {
+					born, err := r.Clone(ctx, core.CloneSpec{
+						Grant: g, Fence: core.Fence{GrantUID: "gh", Epoch: 1, Seq: seq}, CallerCert: callerDER,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					seq++
+					ref, err = r.Park(ctx, born.ID, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				targetFence := core.Fence{GrantUID: "gh", Epoch: 1, Seq: seq}
+				targetID := targetFence.String()
+				switch stage {
+				case "before_channel":
+					be.onBirth = func(fence string) {
+						if fence == targetID {
+							be.exits <- backend.Exit{FiberID: fence, Status: "exit:1"}
+							waitForExitReaped(t, r, fence)
+						}
+					}
+				case "after_route":
+					r.afterRoute = func(fiberID string) {
+						if fiberID == targetID {
+							be.exits <- backend.Exit{FiberID: fiberID, Status: "exit:1"}
+							waitForExitReaped(t, r, fiberID)
+						}
+					}
+				}
+
+				cloneSpec := core.CloneSpec{
+					Grant: g, Fence: targetFence, CallerCert: callerDER,
+				}
+				if op == "resume" {
+					cloneSpec.Source = core.SourceDelta
+					cloneSpec.Ref = ref
+				}
+				handle, err := r.Clone(ctx, cloneSpec)
+				if err != nil {
+					t.Fatalf("Clone(%s, %s) = %v, want handle returned without error for exit replay", op, stage, err)
+				}
+				if handle.ID != targetID {
+					t.Fatalf("handle.ID = %q, want %q", handle.ID, targetID)
+				}
+				if handle.Endpoint != r.cfg.Handoff.Advertise {
+					t.Fatalf("handoff endpoint = %q, want %q", handle.Endpoint, r.cfg.Handoff.Advertise)
+				}
+				if handle.RoutingKey == "" || handle.ServerKeySHA256 == "" || handle.ServerCertDER == "" {
+					t.Fatal("handoff handle lost its birth-time routing or TLS metadata")
+				}
+				if _, _, _, ok := r.HandoffRoute(targetID); ok {
+					t.Fatalf("stale HandoffRoute remained for %s", targetID)
+				}
+				if _, ok := r.cfg.Handoff.Key(targetID); ok {
+					t.Fatalf("stale router key remained for %s", targetID)
+				}
+				ff := be.fiber(targetID)
+				assertChannelPeerClosed(t, ff.handoff)
+			})
+		}
+	}
+}
+
+func TestWarmResumerRewarmsAndBindsCallerIdentityOnResume(t *testing.T) {
+	base := newSandboxBackend(core.TierCheckpoint)
+	be := &struct {
+		*sandboxBackend
+		warmResumerMixin
+	}{base, warmResumerMixin{needsWarm: true}}
+
+	r := newTestRuntime(t, be, func(c *Config) { c.Handoff, c.HandoffKey = handoffRouter(), handoffKey })
+	ctx := context.Background()
+	g := core.Grant{
+		UID: "gh", Tenant: "acme", TemplateDigest: "sha256:tmpl",
+		WBudgetBytes: 64 << 20, Policy: core.Policy{EndpointMode: core.EndpointHandoff}, CallerThumbprint: "jkt",
+	}
+	if err := r.PrepareTemplate(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	born, err := r.Clone(ctx, core.CloneSpec{
+		Grant: g, Fence: core.Fence{GrantUID: "gh", Epoch: 1, Seq: 1}, CallerCert: callerDER,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := r.Park(ctx, born.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Drop the warm helper (and the grant's cached handoff identity).
+	r.DropTemplate(g.UID)
+
+	// 1. Preparation failure must return ErrNotPrepared without calling Resume.
+	base.mu.Lock()
+	base.callOrder = nil
+	base.resumeCalls = 0
+	base.warmErr = errors.New("warm boom")
+	base.mu.Unlock()
+	if _, err := r.Clone(ctx, core.CloneSpec{
+		Grant: g, Fence: core.Fence{GrantUID: "gh", Epoch: 1, Seq: 2},
+		Source: core.SourceDelta, Ref: ref, CallerCert: callerDER,
+	}); !errors.Is(err, ErrNotPrepared) {
+		t.Fatalf("resume on failed re-warm = %v, want ErrNotPrepared", err)
+	}
+	base.mu.Lock()
+	resCallsOnFail := base.resumeCalls
+	base.warmErr = nil
+	base.callOrder = nil
+	base.mu.Unlock()
+	if resCallsOnFail != 0 {
+		t.Fatalf("Resume called %d times when PrepareTemplate failed, want 0", resCallsOnFail)
+	}
+
+	// 2. Successful re-warm runs Warm before Resume and forwards Identity
+	// bound to the resuming caller's certificate.
+	rotatedCallerDER := []byte("rotated caller der")
+	rotSum := sha256.Sum256(rotatedCallerDER)
+	wantRotHash := base64.RawURLEncoding.EncodeToString(rotSum[:])
+
+	resumed, err := r.Clone(ctx, core.CloneSpec{
+		Grant: g, Fence: core.Fence{GrantUID: "gh", Epoch: 1, Seq: 3},
+		Source: core.SourceDelta, Ref: ref, CallerCert: rotatedCallerDER,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.mu.Lock()
+	ev := append([]string(nil), base.callOrder...)
+	base.mu.Unlock()
+	if len(ev) < 2 || ev[0] != "warm gh" || ev[1] != "resume gh/1/3" {
+		t.Fatalf("event order = %v, want [warm gh, resume gh/1/3]", ev)
+	}
+	ff := base.fiber(resumed.ID)
+	if ff.resume == nil || ff.resume.Identity == nil {
+		t.Fatalf("resumed fiber missing Identity: %+v", ff.resume)
+	}
+	if ff.resume.Identity.Caller != wantRotHash {
+		t.Fatalf("resumed Identity.Caller = %q, want %q", ff.resume.Identity.Caller, wantRotHash)
+	}
+	_ = syscall.Close(ff.handoff)
+}
