@@ -53,6 +53,7 @@ func (a *Core) Discard(ctx context.Context, req DiscardRequest) (StatusCode, err
 	hold := a.Ledger.holdSession(g.UID, req.Session)
 	defer hold.release()
 	// The grant may have expired or been removed while waiting for the gate.
+	// Grant removal does not take this gate, so a discard past this check may finish.
 	if code, err := a.checkDiscardGrant(g); err != nil {
 		return code, err
 	}

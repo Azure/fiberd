@@ -64,9 +64,10 @@ func TestDiscard(t *testing.T) {
 	ctx := context.Background()
 
 	type homes struct {
-		a, b   *core.Core
-		ra, rb *discardRuntime
-		st     *store
+		a, b         *core.Core
+		ra, rb       *discardRuntime
+		st           *store
+		whileWaiting func()
 	}
 	clone := func(t *testing.T, a *core.Core, token string) core.CloneResponse {
 		t.Helper()
@@ -162,11 +163,9 @@ func TestDiscard(t *testing.T) {
 			setup: func(t *testing.T, h *homes) string {
 				park(t, h.b, "gb")
 				h.ra.findErr = errors.New("the store must not be asked")
-				h.a.Ledger.Now = func() time.Time {
-					if core.SessionGates(h.a.Ledger) != 0 {
-						return expired.LeaseExpiry.Add(time.Second)
-					}
-					return expired.LeaseExpiry.Add(-time.Second)
+				h.a.Ledger.Now = func() time.Time { return expired.LeaseExpiry.Add(-time.Second) }
+				h.whileWaiting = func() {
+					h.a.Ledger.Now = func() time.Time { return expired.LeaseExpiry.Add(time.Second) }
 				}
 				return ""
 			},
@@ -182,15 +181,7 @@ func TestDiscard(t *testing.T) {
 			setup: func(t *testing.T, h *homes) string {
 				park(t, h.b, "gb")
 				enableRevocation(t, h.a)
-				// Remove the grant on the first clock read under the gate.
-				now := h.a.Ledger.Now
-				h.a.Ledger.Now = func() time.Time {
-					if core.SessionGates(h.a.Ledger) != 0 {
-						h.a.Ledger.Now = now
-						h.a.Remove(ctx, ga.UID)
-					}
-					return now()
-				}
+				h.whileWaiting = func() { h.a.Remove(ctx, ga.UID) }
 				return ""
 			},
 			wantCode: core.DeferredFallback, wantErr: core.ErrGrantRevoked, wantState: "gone", wantStored: true},
@@ -242,15 +233,6 @@ func TestDiscard(t *testing.T) {
 			if tc.setup != nil {
 				detail = tc.setup(t, h)
 			}
-			if tc.noGate {
-				now := a.Ledger.Now
-				a.Ledger.Now = func() time.Time {
-					if core.SessionGates(a.Ledger) != 0 {
-						t.Fatal("Discard checked the grant under a session gate")
-					}
-					return now()
-				}
-			}
 			token, session := tc.token, tc.session
 			if token == "" {
 				token = "ga"
@@ -258,10 +240,18 @@ func TestDiscard(t *testing.T) {
 			if session == "" && !tc.empty {
 				session = "S"
 			}
-			code, err := a.Discard(ctx, core.DiscardRequest{GrantJWT: []byte(token), Session: session, CallerThumbprint: tc.thumbprint})
+			req := core.DiscardRequest{GrantJWT: []byte(token), Session: session, CallerThumbprint: tc.thumbprint}
+			var code core.StatusCode
+			var err error
+			if tc.noGate || h.whileWaiting != nil {
+				code, err = discardWithHeldGate(t, a, token, req, h.whileWaiting)
+			} else {
+				code, err = a.Discard(ctx, req)
+			}
 			if code != tc.wantCode {
 				t.Fatalf("Discard = %d %v, want %d", code, err, tc.wantCode)
 			}
+
 			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Discard err = %v, want %v", err, tc.wantErr)
 			}
@@ -298,5 +288,46 @@ func TestDiscard(t *testing.T) {
 				t.Fatalf("clone S after the discard = %v, want CREATE", r.Kind)
 			}
 		})
+	}
+}
+
+func discardWithHeldGate(t *testing.T, a *core.Core, uid string, req core.DiscardRequest, whileWaiting func()) (core.StatusCode, error) {
+	t.Helper()
+	release, waiting := core.HoldSession(a.Ledger, uid, req.Session)
+	defer release()
+	type result struct {
+		code core.StatusCode
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, err := a.Discard(t.Context(), req)
+		done <- result{code, err}
+	}()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case r := <-done:
+			if whileWaiting != nil {
+				t.Fatalf("Discard returned before waiting for the session gate: %v", r.err)
+			}
+			return r.code, r.err
+		case <-tick.C:
+			if !waiting() {
+				continue
+			}
+			if whileWaiting == nil {
+				t.Fatal("Discard waited for the session gate before rejecting the grant")
+			}
+			whileWaiting()
+			release()
+			tick.Stop()
+			whileWaiting = nil
+		case <-deadline.C:
+			t.Fatal("timed out waiting for Discard")
+		}
 	}
 }
